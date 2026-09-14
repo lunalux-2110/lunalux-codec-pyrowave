@@ -1,0 +1,61 @@
+LunaLux PyroWave codec plugin
+Copyright (c) 2026 the LunaLux 2110 project
+
+Licensed under the MIT License (see LICENSE).
+
+MIT alone, not the engine's "MIT OR Apache-2.0" dual licence, because this
+repository distributes a derivative of MIT-licensed code (see below) and
+matching its terms is the honest thing to do. MIT is also GPLv2-compatible,
+so nothing here forecloses a GPL consumer the way Apache-2.0 would (ADR 0003,
+amended 2026-09-13).
+
+
+PyroWave, vendored
+------------------
+
+`vendor/pyrowave/` is a copy of the Metal port of PyroWave:
+
+    upstream   https://github.com/Themaister/pyrowave
+    revision   d2997ac172bdc00e29c58e3f2938acb7e94580bf (2026-09-10)
+    author     Hans-Kristian Arntzen
+    licence    MIT (vendor/pyrowave/LICENSE), which upstream's
+               vendor/pyrowave/metal/README.md states covers the port too
+
+Copied: `metal/` (the port itself, minus upstream's Xcode project, which is
+not part of this build), `bitstream/` (the format description), `LICENSE` and
+the top-level `README.md`. The Vulkan implementation, the shader transpiler,
+the evaluator and upstream's own tools are not copied and are not used.
+
+Two patches are applied to the vendored copy, both kept as files in
+`vendor/patches/` so the divergence from upstream is always readable as a
+diff rather than having to be excavated from a merge:
+
+  * `10bit-metal-input.patch` — 10-bit input for the Metal port: R16Unorm
+    input textures, two more CPU buffer formats, and the IOSurface wrapper
+    choosing its pixel format from the surface's element size. 46 added
+    lines, no shader changes. Written and measured by C-01; carried here
+    because upstream has not taken it. ADR 0026 section 4 requires 10-bit end
+    to end, so this patch is not optional.
+  * `quiet-bitstream-log.patch` — lets an embedder compile out the bitstream
+    parser's `fprintf(stderr, ...)` calls. Every one of them is reached by a
+    packet that did not parse, and a lossy receive path produces those by the
+    thousand; a plugin may not narrate its host's stderr about input it is
+    contracted to tolerate. Upstream behaviour is unchanged unless
+    `PYROWAVE_BITSTREAM_QUIET` is defined.
+
+Upstream disclaims the Metal port: its README says it is an AI assisted port,
+that upstream "is not able to maintain or support this port beyond the
+absolute minimum", and that it "may be removed entirely at some point". ADR
+0015's 2026-09-14 amendment accepts that risk with fork-or-re-port as the
+mitigation, and this vendored copy at a pinned revision is where that
+mitigation starts. `vendor/VENDORING.md` is the record.
+
+
+Patents
+-------
+
+PyroWave uses the CDF 9/7 wavelet (Cohen, Daubechies and Feauveau, 1992) and
+no entropy coder at all. C-01 wrote the patent picture down once, with the
+JPEG XS comparison, in its SESSION-NOTES on
+`lunalux-meta/workflow/task-briefs/C-01-compression-recon.md`. Cite that
+rather than re-litigating it.

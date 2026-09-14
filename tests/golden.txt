@@ -1,0 +1,8 @@
+# lunalux-codec-pyrowave known answer
+# 640x360 4:4:4 10-bit, 4.000 bpp ceiling, 1200-byte packet request,
+# the probe's built-in picture, PYROWAVE_PRECISION at its default.
+# `hash` is FNV-1a over the three decoded planes, not over the wire
+# bytes: the packetized bitstream is not byte-stable run to run.
+packets 116
+bytes 114952
+hash a6ee790ddfd9b62e

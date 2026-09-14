@@ -1,0 +1,23 @@
+diff --git a/metal/pyrowave_bitstream.cpp b/metal/pyrowave_bitstream.cpp
+index 27b9500..959dbd7 100644
+--- a/metal/pyrowave_bitstream.cpp
++++ b/metal/pyrowave_bitstream.cpp
+@@ -6,7 +6,18 @@
+ 
+ // Granite's LOGE is not available here; the CPU bitstream path is deliberately
+ // dependency free, so errors go straight to stderr.
++//
++// LunaLux patch: a library embedded in someone else's process cannot write to
++// their stderr on input it is contracted to tolerate. Every message below is
++// reached by a packet that did not parse, and a lossy receive path produces
++// those by the thousand -- so an embedder can compile them out and read the
++// result code instead. Upstream behaviour is unchanged when the macro is not
++// defined.
++#if defined(PYROWAVE_BITSTREAM_QUIET)
++#define PYROWAVE_LOGE(...) ((void)0)
++#else
+ #define PYROWAVE_LOGE(...) fprintf(stderr, "pyrowave: " __VA_ARGS__)
++#endif
+ 
+ namespace PyroWave
+ {
