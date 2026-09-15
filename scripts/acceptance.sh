@@ -15,14 +15,16 @@
 #      are declared in describe.
 #   5. The ABI discipline: null refused, double destroy a no-op, wrong-size
 #      buffers failed by name.
-#   6. Nothing but the ABI is exported from the dylib.
+#   6. Exactly ONE symbol is exported from the dylib (ruling 2).
+#   7. A 4:2:2 frame through the 4:4:4 codec, at the same quality floor
+#      (ruling 1: the conversion is exact, so it may not be worse).
+#   8. The same frame encodes to the same wire bytes (ADR 0026's
+#      consequence: no uninitialised memory reaches a packet).
 #
-# Where the engine's half is concerned: C-02 hosts this ABI and had not merged
-# when this script was written, so by default the acceptance runs against this
-# repo's own harness. If the engine checkout beside this one has grown a codec
-# host with its own acceptance path, this script finds it and runs that too,
-# with `pyrowave` substituted for the null codec. Which of the two ran is
-# printed at the end, plainly, because the difference matters.
+# Where the engine's half is concerned: this script finds
+# `$LUNALUX_ENGINE/scripts/codec-acceptance.sh` and runs it with `pyrowave`
+# substituted for the null codec. Which of the two ran is printed at the end,
+# plainly, because the difference matters.
 #
 # Nothing outside this repo's build/ directory and one mktemp directory is
 # written, and the temp directory is removed on every exit path.
@@ -81,18 +83,34 @@ run "8-bit 4:2:0" \
 run "loss tolerance" loss
 run "known answer" golden --golden "$REPO/tests/golden.txt"
 
+# Ruling 1's crossing, across the real ABI. The engine's wire is 4:2:2 and
+# this bitstream has no 4:2:2 at all; the plugin advertises it and converts,
+# and because ST 2110's 4:2:2 is left-sited the conversion is exactly
+# invertible -- so this must land at the same floor as the 4:4:4 run above,
+# not merely at some floor of its own.
+run "4:2:2 through a 4:4:4 codec" \
+    chroma422 --width 1920 --height 1080 --depth 10
+
+# ADR 0026's 2026-09-14 consequence. C-03 measured identical input producing
+# identical pictures and different wire bytes; the padding was uninitialised
+# threadgroup memory, and uninitialised process memory in a datagram is an
+# information leak even on a private network. This fails without
+# vendor/patches/zero-sign-bank-padding.patch.
+run "wire determinism" determinism --width 1280 --height 720 --depth 10
+
 echo
 echo "=== the engine's half ==="
 HOST_ACCEPTANCE="$ENGINE/scripts/codec-acceptance.sh"
 if [ -x "$HOST_ACCEPTANCE" ]; then
     echo "found $HOST_ACCEPTANCE -- running the engine's codec path with"
     echo "pyrowave substituted for the null codec."
-    "$HOST_ACCEPTANCE" --codec-dir "$CODEC_DIR" --codec pyrowave
-    RAN="the engine's own acceptance path (C-02 is merged)"
+    # C-01's floor on generator-class content is 3-4 codes of 1023.
+    "$HOST_ACCEPTANCE" --codec-dir "$CODEC_DIR" --codec pyrowave --max-worst-error 4
+    RAN="the engine's own acceptance path (the two halves met)"
 else
     echo "no codec host acceptance script at $HOST_ACCEPTANCE."
-    echo "C-02 had not merged, so nothing on the engine side was driven."
-    RAN="this repo's own harness only (C-02 not merged)"
+    echo "Set LUNALUX_ENGINE to an engine checkout that has one."
+    RAN="this repo's own harness only (no engine acceptance script found)"
 fi
 
 echo

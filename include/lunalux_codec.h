@@ -1,15 +1,121 @@
 /* LunaLux 2110 — the codec plugin ABI, version 1.
  *
- * PROVISIONAL COPY. The canonical header for this ABI is
- * `lunalux-engine/crates/lunalux-codec-host/include/lunalux_codec.h`, which
- * C-02 writes from `lunalux-meta/interfaces/codec-plugin.md`. C-02 and C-03
- * ran in parallel, so when this file was written the canonical header did not
- * exist yet: every declaration below is transcribed from the DRAFT interface
- * doc's prose, and where the prose does not reach, the gap is marked
- * `ABI-GAP` with the choice this plugin made. Reconciling the two copies is
- * owed before the interface is promoted to STABLE.
+ * The contract prose is `lunalux-meta/interfaces/codec-plugin.md`; this
+ * file is its exact spelling, and it is the artifact both halves build
+ * against — the host in `lunalux-codec-host`, and every plugin, starting
+ * with `lunalux-codec-pyrowave`.
  *
- * Licensed MIT (see ../LICENSE).
+ * ===================================================================
+ * THIS IS A COPY
+ * ===================================================================
+ *
+ * The canonical file is the engine's:
+ *
+ *     lunalux-engine/crates/lunalux-codec-host/include/lunalux_codec.h
+ *
+ * This is a byte-for-byte copy of it, taken at C-04, with only this block
+ * added. C-03's version of this file was a *provisional transcription* of
+ * the DRAFT prose, with every gap marked `ABI-GAP` and a choice made; all
+ * four of those gaps are now ruled and the transcription is gone. Do not
+ * edit this file to change the ABI — change the engine's, which is the
+ * definition, and copy it here. `scripts/build.sh` fails the build if the
+ * two ever differ.
+ *
+ * WRITTEN BY HAND, not generated. `lunalux.h` is cbindgen output because
+ * its Rust side is the definition; here the *header* is the definition —
+ * a plugin may be written in C, C++, Zig or anything else that speaks the
+ * C ABI, and none of those would read a Rust crate. The Rust mirror lives
+ * in `src/abi.rs` and is kept in sync by a test that compares every size,
+ * alignment and field offset against this file's layout.
+ *
+ * RECONCILED 2026-09-14 (C-04) against `codec-plugin.md`'s Rulings
+ * section. C-02 wrote this header and C-03 wrote a provisional copy, in
+ * parallel, against prose that did not reach every spelling; the architect
+ * ruled on all seven divergences and this file is both halves' single
+ * answer. Each ruling is cited at the declaration it governs, so that a
+ * future reader can tell a ruled decision from a free one.
+ *
+ * Licensed MIT OR Apache-2.0 at its source, which this MIT repo may carry
+ * and does. A plugin author takes neither licence by implementing this
+ * interface: ADR 0015's whole point is that the licensing question lands
+ * at this boundary and not inside it.
+ *
+ * ===================================================================
+ * How a plugin is loaded
+ * ===================================================================
+ *
+ * A plugin is a dynamic library exporting exactly ONE symbol:
+ *
+ *     const lunalux_codec_v1 *lunalux_codec_describe_v1(void);
+ *
+ * Everything else — creating an encoder, taking packets, decoding — hangs
+ * off the function pointers in the struct that call returns (RULING 2).
+ * One symbol rather than a dozen because that is what makes rule 4
+ * (versioning is additive) true in practice: a v2 is a second exported
+ * symbol returning a different struct, and a host can speak both without
+ * a plugin having to guess which it is talking to.
+ *
+ * The host calls describe once at load time and checks `abi_version`. A
+ * version it does not speak means the plugin is SKIPPED AND NAMED in the
+ * log — never loaded hopefully, never guessed at.
+ *
+ * ===================================================================
+ * Ownership
+ * ===================================================================
+ *
+ * 1. The host owns every buffer it passes in; the plugin must not keep a
+ *    pointer past the call it arrived on.
+ * 2. Everything reachable from `lunalux_codec_v1` — the strings, the
+ *    struct itself — belongs to the plugin and must have STATIC lifetime.
+ *    The host never frees any of it.
+ * 3. Coded packets are copied into host-provided buffers. One memcpy is
+ *    the toll this boundary charges.
+ * 4. No callbacks cross the boundary in either direction. The host owns
+ *    every thread; a plugin must not create one that calls back in.
+ *
+ * ===================================================================
+ * Sample layout  (RULING 3)
+ * ===================================================================
+ *
+ * Every sample a frame carries is one unit per component per position:
+ *
+ *   -  8-bit: one `uint8_t`.
+ *   - 10-bit: one `uint16_t`, native endian, **normalized over the full
+ *     16-bit range** — `c << 6 | c >> 4` on the way in, `>> 6` on the way
+ *     out. That is bit replication, which is exact in both directions.
+ *
+ * Full-range and not right-justified because it is the only layout that
+ * costs nothing on either side: it is what an `R16Unorm` texture and an
+ * IOSurface of 2-byte elements already mean, so no pass over the pixels
+ * happens at the boundary. A host that hands over right-justified codes
+ * gets a picture at 1/64 amplitude — loud rather than subtle, which is
+ * the point.
+ *
+ * **A consequence worth stating plainly, because it is not obvious:** a
+ * bit-packed wire format is NOT a frame this ABI can carry. ST 2110-20's
+ * 4:2:2 10-bit pixel group is 40 bits of `cb y0 cr y1` sliced into five
+ * octets (RFC 4175 §4.3) and contains no 16-bit sample anywhere. Whatever
+ * unpacks those pgroups into samples does so BEFORE this boundary.
+ *
+ * ===================================================================
+ * Error reporting  (RULING 6)
+ * ===================================================================
+ *
+ * Integer-returning entry points return >= 0 on success — a count or a
+ * length — and a negative `lunalux_codec_result` on failure. Calls with
+ * nothing to count return `LUNALUX_CODEC_OK`, which is zero.
+ * Pointer-returning ones return NULL. Three calls give the reason:
+ *
+ *   - `encoder_last_error(instance)` / `decoder_last_error(instance)` for
+ *     a failure on a live instance. Two calls rather than one because C
+ *     has no common type over two opaque instance kinds to spell it with.
+ *   - `create_error()` for a create that returned no instance, which is
+ *     the one failure with nowhere to hang an error off.
+ *
+ * A returned string is valid until the next call on that instance (or,
+ * for `create_error`, until the next create). The host copies it before
+ * doing anything else. None of the three ever returns NULL: "no error" is
+ * a string like any other.
  */
 
 #ifndef LUNALUX_CODEC_H
@@ -20,286 +126,358 @@
 
 #ifdef __cplusplus
 extern "C" {
-#else
-#include <stdbool.h>
 #endif
 
-/* The one version this header describes. A host that reads a different value
- * out of `describe` skips the plugin and says so; it never guesses. */
+/* The ABI version this header describes. */
 #define LUNALUX_CODEC_ABI_VERSION 1u
 
-/* ---------------------------------------------------------------- results */
+/* ---------------------------------------------------------------- */
+/* Capability flags — `lunalux_codec_v1.capabilities`                */
+/* ---------------------------------------------------------------- */
+
+/* The plugin can encode. `encoder_create` and the two encode calls must
+ * be non-NULL. */
+#define LUNALUX_CODEC_CAP_ENCODE        (1u << 0)
+/* The plugin can decode. `decoder_create` and the two decode calls must
+ * be non-NULL. */
+#define LUNALUX_CODEC_CAP_DECODE        (1u << 1)
+/* The plugin accepts a frame whose `kind` is a platform surface. This is
+ * the ADR 0025 path: a producer whose pixels are already on the GPU hands
+ * the surfaces over and no one pays the staging copy. */
+#define LUNALUX_CODEC_CAP_SURFACE       (1u << 2)
+/* The plugin accepts a frame whose `kind` is host planes. A plugin that
+ * declares neither this nor CAP_SURFACE is refused at load: it could not
+ * be given a frame at all. */
+#define LUNALUX_CODEC_CAP_HOST_PLANES   (1u << 3)
+
+/* ---------------------------------------------------------------- */
+/* Chroma and depth — masks in `describe`, single values elsewhere   */
+/* ---------------------------------------------------------------- */
+
+/* Chroma structure. One set of constants serves three jobs: a mask in
+ * `describe`, a single value in a config, and a single value on a frame.
+ *
+ * RULING 1: **`LUNALUX_CODEC_CHROMA_422` exists**, and it is a third mask
+ * bit rather than a re-spelling of the other two — additive, which is what
+ * rule 4 protects. C-02 raised the gap and recommended exactly this; the
+ * architect adopted it.
+ *
+ * The two places this value appears mean DIFFERENT things, and conflating
+ * them is the wrong-pixels failure this ruling exists to prevent:
+ *
+ *   - `lunalux_codec_config.chroma` is **what the codec is configured to
+ *     produce** — the structure its bitstream carries.
+ *   - `lunalux_codec_frame.chroma` is **what the bytes are**, never what
+ *     the codec was configured with.
+ *
+ * So a plugin whose bitstream has no 4:2:2 (PyroWave: one bit, 420 or
+ * 444) still advertises 422 in `chroma_mask` and converts internally —
+ * C-01 measured that conversion exactly invertible, which is what makes
+ * 4:4:4 the honest carriage for a 4:2:2 source. A host hands over a frame
+ * whose `chroma` a plugin did NOT advertise at its peril: the plugin
+ * refuses it by name. A configuration refusal on a first run, never wrong
+ * pixels silently.
+ *
+ * `chroma_mask` is therefore the set of chroma a FRAME may be in. A codec
+ * that can be *configured* 444 and *fed* 422 advertises both bits. */
+#define LUNALUX_CODEC_CHROMA_444        (1u << 0)
+#define LUNALUX_CODEC_CHROMA_420        (1u << 1)
+#define LUNALUX_CODEC_CHROMA_422        (1u << 2)
+
+#define LUNALUX_CODEC_DEPTH_8           (1u << 0)
+#define LUNALUX_CODEC_DEPTH_10          (1u << 1)
+#define LUNALUX_CODEC_DEPTH_12          (1u << 2)
+
+/* ---------------------------------------------------------------- */
+/* Results  (RULING 6 — the convention C-03 built, ratified)         */
+/* ---------------------------------------------------------------- */
 
 /* Zero is success and every error is negative, as in `lunalux.h`.
  *
- * ABI-GAP: the DRAFT gives `encode_begin` and `encode_take` return values
- * ("-> packet_count", "-> len") but no result convention. This header makes
- * those two return a non-negative count/length or a negative code from this
- * enum, and every other call return a code from it directly. */
+ * The sentinel pins the enum to `int`, so a `lunalux_codec_result` and the
+ * `int32_t` the vtable's entry points return are the same 4 bytes. The
+ * vtable spells them `int32_t` because half of those calls return a count
+ * or a length in the same slot, and one type across the whole table is
+ * what keeps `tests/header_sync.rs` able to check it. */
 typedef enum lunalux_codec_result
 {
-	LUNALUX_CODEC_OK = 0,
+    LUNALUX_CODEC_OK = 0,
 
-	/* A required pointer argument was null. */
-	LUNALUX_CODEC_ERR_NULL_ARG = -1,
-	/* An instance handle was not one this plugin handed out, or was already
-	 * destroyed. Refused, never dereferenced (rule 3). */
-	LUNALUX_CODEC_ERR_BAD_HANDLE = -2,
-	/* A field of the config or the frame is out of range, or names something
-	 * this plugin did not declare in `describe`. */
-	LUNALUX_CODEC_ERR_UNSUPPORTED = -3,
-	/* A host-provided buffer was too small. `last_error` names it. */
-	LUNALUX_CODEC_ERR_SHORT_BUFFER = -4,
-	/* A packet index was outside the range `encode_begin` reported. */
-	LUNALUX_CODEC_ERR_RANGE = -5,
-	/* `encode_take` before `encode_begin`, or `decode_finish` with nothing
-	 * pushed since the last one. */
-	LUNALUX_CODEC_ERR_SEQUENCE = -6,
-	/* A pushed packet did not parse. NOT fatal: the frame still decodes,
-	 * with whatever the packet carried missing (loss tolerance by
-	 * contract). The host may count these. */
-	LUNALUX_CODEC_ERR_CORRUPT_PACKET = -7,
-	/* Out of memory, or a GPU allocation failed. */
-	LUNALUX_CODEC_ERR_NO_MEMORY = -8,
-	/* The codec backend refused, and `last_error` carries its words. */
-	LUNALUX_CODEC_ERR_BACKEND = -9,
+    /* A required pointer argument was null. */
+    LUNALUX_CODEC_ERR_NULL_ARG = -1,
+    /* An instance handle was not one this plugin handed out, or was
+     * already destroyed. Refused, never dereferenced (rule 3). */
+    LUNALUX_CODEC_ERR_BAD_HANDLE = -2,
+    /* A field of the config or the frame is out of range, or names
+     * something the plugin did not declare in `describe`. A frame whose
+     * `chroma` is not in `chroma_mask` lands here (RULING 1). */
+    LUNALUX_CODEC_ERR_UNSUPPORTED = -3,
+    /* A host-provided buffer was too small. `last_error` names it, with
+     * the size it needed. */
+    LUNALUX_CODEC_ERR_SHORT_BUFFER = -4,
+    /* A packet index was outside the range `encode_begin` reported. */
+    LUNALUX_CODEC_ERR_RANGE = -5,
+    /* `encode_take` before `encode_begin`, or a call out of order. */
+    LUNALUX_CODEC_ERR_SEQUENCE = -6,
+    /* A pushed packet did not parse. NOT fatal: the frame still decodes,
+     * with whatever the packet carried missing (loss tolerance by
+     * contract). The host may count these. */
+    LUNALUX_CODEC_ERR_CORRUPT_PACKET = -7,
+    /* Out of memory, or a GPU allocation failed. */
+    LUNALUX_CODEC_ERR_NO_MEMORY = -8,
+    /* The codec backend refused, and `last_error` carries its words. */
+    LUNALUX_CODEC_ERR_BACKEND = -9,
 
-	LUNALUX_CODEC_RESULT_INT_MAX = 0x7fffffff
+    LUNALUX_CODEC_RESULT_INT_MAX = 0x7fffffff
 } lunalux_codec_result;
 
-/* ------------------------------------------------------------ enumerations */
+/* ---------------------------------------------------------------- */
+/* Frames                                                            */
+/* ---------------------------------------------------------------- */
 
-/* Chroma sampling.
+/* Which storage a frame is in.
  *
- * ABI-GAP (the sharp one — see this repo's SESSION-NOTES entry on the C-03
- * brief). The DRAFT names 444 and 420 and nothing else, so those are the only
- * two values here. The ST 2110-20 wire raster is 4:2:2, and C-03's brief puts
- * the exactly-invertible 4:2:2<->4:4:4 conversion inside the plugin — which
- * this ABI as drafted gives the host no way to ask for, because it cannot
- * name a 4:2:2 frame. The conversion is implemented and tested here
- * (`src/chroma422.h`) and is one enumerator away from being reachable; the
- * enumerator is the architect's to add, not this session's to invent. */
-typedef enum lunalux_codec_chroma
-{
-	LUNALUX_CODEC_CHROMA_420 = 0,
-	LUNALUX_CODEC_CHROMA_444 = 1,
-	LUNALUX_CODEC_CHROMA_INT_MAX = 0x7fffffff
-} lunalux_codec_chroma;
+ * RULING 5 closes this doc's own open spelling: `IOSURFACE` is the Darwin
+ * one and today's only one; the next platform takes the next number and no
+ * existing value moves. */
+#define LUNALUX_CODEC_FRAME_HOST_PLANES 0u
+#define LUNALUX_CODEC_FRAME_IOSURFACE   1u
 
-/* Capability flags, as reported by `describe`. */
-enum
-{
-	LUNALUX_CODEC_CAP_ENCODE           = 1u << 0,
-	LUNALUX_CODEC_CAP_DECODE           = 1u << 1,
-	/* Accepts (and produces) frames as a platform surface — IOSurfaceRef on
-	 * Darwin — with no staging copy. */
-	LUNALUX_CODEC_CAP_SURFACE          = 1u << 2,
-	/* Accepts (and produces) frames as host planes: pointers and strides. */
-	LUNALUX_CODEC_CAP_HOST_PLANES      = 1u << 3
-};
+/* Planes a frame may carry in host memory. Four covers Y/Cb/Cr plus
+ * alpha; nothing this project transports needs more, and a fixed array
+ * keeps the struct plain C with no allocation on either side. */
+#define LUNALUX_CODEC_MAX_PLANES 4
 
-/* Supported-chroma and supported-depth flags, as reported by `describe`. */
-enum
-{
-	LUNALUX_CODEC_CHROMA_BIT_420 = 1u << 0,
-	LUNALUX_CODEC_CHROMA_BIT_444 = 1u << 1
-};
-
-enum
-{
-	LUNALUX_CODEC_DEPTH_BIT_8  = 1u << 0,
-	LUNALUX_CODEC_DEPTH_BIT_10 = 1u << 1
-};
-
-/* The kind tag on a platform surface frame.
+/* Platform surfaces a frame may carry.
  *
- * ABI-GAP: the DRAFT leaves "the exact platform-surface enum spelling" open.
- * `NONE` is deliberately zero so a zeroed frame struct means host planes. */
-typedef enum lunalux_codec_surface_kind
-{
-	LUNALUX_CODEC_SURFACE_NONE      = 0,
-	LUNALUX_CODEC_SURFACE_IOSURFACE = 1,
-	LUNALUX_CODEC_SURFACE_INT_MAX   = 0x7fffffff
-} lunalux_codec_surface_kind;
-
-/* ---------------------------------------------------------------- describe */
-
-/* Static for the life of the loaded library: the plugin owns this memory and
- * every string in it (rule 2). */
-typedef struct lunalux_codec_describe
-{
-	/* Must be LUNALUX_CODEC_ABI_VERSION. First field so a host reading a
-	 * plugin it does not speak reads nothing else. */
-	uint32_t abi_version;
-
-	/* "pyrowave" — how the host names this codec to itself and on disk. */
-	const char *codec_id;
-	/* The SDP media subtype: "pyrowave", as in `video/pyrowave` (ADR 0026). */
-	const char *media_subtype;
-	/* For humans: "PyroWave (Metal)". */
-	const char *human_name;
-	/* This plugin's own version, not the ABI's. */
-	const char *plugin_version;
-
-	/* LUNALUX_CODEC_CAP_*. */
-	uint32_t capabilities;
-	/* LUNALUX_CODEC_CHROMA_BIT_*. */
-	uint32_t chroma_mask;
-	/* LUNALUX_CODEC_DEPTH_BIT_*. */
-	uint32_t depth_mask;
-} lunalux_codec_describe;
-
-/* The one exported symbol a host looks for. Never returns NULL. */
-const lunalux_codec_describe *lunalux_codec_describe_v1(void);
-
-/* A host may declare the symbol itself; this typedef saves it the trouble. */
-typedef const lunalux_codec_describe *(*lunalux_codec_describe_v1_fn)(void);
-
-/* ------------------------------------------------------------------ config */
-
-typedef struct lunalux_codec_config
-{
-	int32_t width;                 /* luma extent, > 0 */
-	int32_t height;
-	lunalux_codec_chroma chroma;
-	int32_t bit_depth;             /* 8 or 10 */
-
-	/* Target bits per pixel against the luma raster, x1000. 400 means
-	 * 0.4 bpp (C-01's transparent rate for a luma ramp); 6000 means 6 bpp
-	 * (its rate for camera content). Rate control is a ceiling, not a
-	 * target: the encoder routinely spends less. */
-	uint32_t bits_per_pixel_x1000;
-
-	/* Frame rate, for anything the codec paces by. PyroWave is intra-only
-	 * and does not use it; it is recorded and reported back in errors. */
-	uint32_t frame_rate_num;
-	uint32_t frame_rate_den;
-} lunalux_codec_config;
-
-/* ------------------------------------------------------------------- frame */
-
-/* A frame is either host planes or a platform surface, and `surface_kind`
- * says which: NONE means read `planes`/`strides`.
+ * RULING 5: platform surfaces are **per-plane**, `void *surfaces[3]`. A
+ * planar codec takes planar surfaces; one packed surface would have
+ * forced a second vendored patch on PyroWave, whose GPU entry point takes
+ * three `IOSurfaceRef`s (`pyrowave_gpu_input.planes[3]`).
  *
- * Sample layout, both directions:
- *   - 8-bit:  one uint8 per sample.
- *   - 10-bit: one uint16 per sample, little endian, **normalized over the
- *     full 16-bit range** — code * 65535 / 1023, which bit replication
- *     (`c << 6 | c >> 4`) computes exactly and `>> 6` inverts exactly.
- *     A right-justified 10-bit code would be read at 1/64 amplitude.
- *
- * ABI-GAP: the DRAFT says "bit depth" and does not say how a 10-bit sample
- * sits in memory. Full-range normalization is the choice here because it is
- * the only one that costs nothing on either side: it is what an R16Unorm
- * texture and an IOSurface of 2-byte elements already mean, so no pass over
- * the pixels is needed at the boundary in either direction. C-01's harness
- * (`spikes/c01/bench/pwbench.m`) does exactly this, which is why it is the
- * precedent rather than an invention. It needs a line in the contract.
- *
- * Planes are Y, Cb, Cr. For 4:2:0 the chroma planes are half width and half
- * height; for 4:4:4 they match the luma plane. */
-typedef struct lunalux_codec_frame
-{
-	lunalux_codec_surface_kind surface_kind;
+ * Three and not MAX_PLANES: the ruling says three, and this file follows
+ * the ruling rather than tidying it. The asymmetry is real and means an
+ * alpha plane can cross in host memory but not as a surface — no producer
+ * this engine has needs that, and widening it later is additive. */
+#define LUNALUX_CODEC_MAX_SURFACES 3
 
-	/* surface_kind != NONE: one opaque handle per plane — IOSurfaceRef for
-	 * IOSURFACE. The host owns them; the plugin does not retain them past
-	 * the call. `surfaces[1]` and `surfaces[2]` NULL means `surfaces[0]` is
-	 * a biplanar NV12 surface, which is 4:2:0 only.
-	 *
-	 * ABI-GAP: the DRAFT says "kind tag + opaque handle", singular, and
-	 * lists "the exact platform-surface enum spelling" as open. One handle
-	 * is not enough for a planar codec on Metal: PyroWave's own GPU entry
-	 * point takes three IOSurfaceRefs (`pyrowave_gpu_input.planes[3]`), and
-	 * a single three-plane IOSurface cannot be fed to it without a second
-	 * patch to the vendored port — which is exactly the divergence ADR
-	 * 0015's amendment wants kept small. Per-plane handles also read the
-	 * same way as the host-planes variant right below. */
-	void *surfaces[3];
-
-	/* surface_kind == NONE: three planes and their row strides in bytes.
-	 * Read-only to the plugin on encode, written by it on decode. */
-	void *planes[3];
-	size_t strides[3];
+/* One frame handed across the boundary, in either storage.
+ *
+ * One struct rather than a union, so that a language binding that cannot
+ * express a C union can still describe it exactly. Fields belonging to
+ * the other `kind` are zero and must be ignored.
+ *
+ * For HOST_PLANES: `plane_count` entries of `planes`/`strides` are valid,
+ * each plane being as many rows as its component has (`height` for luma,
+ * and the chroma-subsampled height for chroma) of `strides[i]` bytes.
+ * For IOSURFACE: `surfaces` holds one `IOSurfaceRef` per plane, borrowed
+ * for the duration of the call — a plugin that wants one longer calls
+ * `CFRetain` itself.
+ *
+ * `planes` is `uint8_t *` and not `const uint8_t *` because one struct
+ * serves both directions and `decode_finish` writes through it. **An
+ * encode input is read-only**: a plugin that writes into the frame it was
+ * given for `encode_begin` is breaking this contract, not using it.
+ *
+ * `chroma` is **what these bytes are** (RULING 1) — see the CHROMA_*
+ * constants. `depth` says how wide a sample is; the layout is RULING 3's,
+ * documented at the top of this file. Between them they fix the meaning
+ * of every byte `planes`/`surfaces` point at, which is the property that
+ * makes a frame readable by a plugin that did not produce it.
+ */
+typedef struct lunalux_codec_frame {
+    uint32_t kind;            /* LUNALUX_CODEC_FRAME_* */
+    uint32_t width;
+    uint32_t height;
+    uint32_t chroma;          /* one LUNALUX_CODEC_CHROMA_* value */
+    uint32_t depth;           /* one LUNALUX_CODEC_DEPTH_* value */
+    uint32_t plane_count;     /* HOST_PLANES only; 0 otherwise */
+    uint8_t *planes[LUNALUX_CODEC_MAX_PLANES];   /* HOST_PLANES only */
+    size_t   strides[LUNALUX_CODEC_MAX_PLANES];  /* bytes per row */
+    void    *surfaces[LUNALUX_CODEC_MAX_SURFACES]; /* IOSURFACE only */
 } lunalux_codec_frame;
 
-/* --------------------------------------------------------------- instances */
+/* ---------------------------------------------------------------- */
+/* Instance configuration                                            */
+/* ---------------------------------------------------------------- */
 
+/* What an encoder or decoder instance is being asked to do.
+ *
+ * `bpp_x1000` is the target bits per pixel times 1000, as an integer, so
+ * that the boundary carries no floating point: 0.4 bpp is 400, 6.0 bpp is
+ * 6000. A decoder ignores it. Zero means "the codec's own default".
+ *
+ * `chroma` here is **what the codec is configured to produce** — the
+ * structure of its bitstream — which is not necessarily the chroma of the
+ * frames it will be handed (RULING 1; see the CHROMA_* constants).
+ */
+typedef struct lunalux_codec_config {
+    uint32_t width;
+    uint32_t height;
+    uint32_t chroma;          /* one LUNALUX_CODEC_CHROMA_* value */
+    uint32_t depth;           /* one LUNALUX_CODEC_DEPTH_* value */
+    uint32_t bpp_x1000;       /* target bits per pixel × 1000; 0 = default */
+    uint32_t frame_rate_num;
+    uint32_t frame_rate_den;
+
+    /* Bytes the encoder should aim to fit one coded packet into.
+     *
+     * RULING 4: this **joins the config** because it is a property of the
+     * path, not of the codec — it follows the MTU, and TR-06's jumbo lever
+     * moves it from 1200 to 8000, which C-01 measured as the difference
+     * between 51 oversized packets per frame and none. The host passes the
+     * session's payload boundary: the same number the packetizer uses.
+     *
+     * It is a request, not a guarantee. A coded block is the smallest unit
+     * a packet can carry, so a packet may come back LARGER than this —
+     * C-01 measured 1592 bytes against a 1200-byte ask. Splitting such a
+     * packet is the payload format's job (ADR 0026 §2). A decoder ignores
+     * this field; zero asks for the codec's own default. */
+    uint32_t packet_boundary;
+} lunalux_codec_config;
+
+/* ---------------------------------------------------------------- */
+/* Instance handles                                                  */
+/* ---------------------------------------------------------------- */
+
+/* Opaque, and two distinct types rather than one `void *`, which is what
+ * lets `encoder_last_error` and `decoder_last_error` be two separately
+ * typed calls (RULING 6) instead of one call a caller can pass the wrong
+ * kind of instance to. */
 typedef struct lunalux_codec_encoder_opaque *lunalux_codec_encoder;
 typedef struct lunalux_codec_decoder_opaque *lunalux_codec_decoder;
 
-/* NULL on failure; `lunalux_codec_create_error()` says why. */
-lunalux_codec_encoder lunalux_codec_encoder_create(const lunalux_codec_config *config);
-/* A no-op on NULL and on a handle this plugin did not hand out, so a double
- * destroy is a no-op rather than a crash (rule 3). */
-void lunalux_codec_encoder_destroy(lunalux_codec_encoder encoder);
+/* ---------------------------------------------------------------- */
+/* The one struct the one exported symbol returns                    */
+/* ---------------------------------------------------------------- */
 
-lunalux_codec_decoder lunalux_codec_decoder_create(const lunalux_codec_config *config);
-void lunalux_codec_decoder_destroy(lunalux_codec_decoder decoder);
+typedef struct lunalux_codec_v1 {
+    /* Must equal LUNALUX_CODEC_ABI_VERSION. Checked first, before any
+     * other field is read: a struct from a version we do not speak has
+     * no fields we may assume the meaning of. */
+    uint32_t abi_version;
 
-/* Why a create failed. There is no instance to hang it off yet.
- *
- * ABI-GAP: the DRAFT gives `last_error(instance)` and no way to report a
- * failed create. This returns a string valid until the next create call on
- * any thread. */
-const char *lunalux_codec_create_error(void);
+    /* Capability flags, LUNALUX_CODEC_CAP_*. */
+    uint32_t capabilities;
 
-/* ------------------------------------------------------------------ encode */
+    /* Chroma structures a FRAME handed to this codec may be in, as a mask
+     * of LUNALUX_CODEC_CHROMA_* (RULING 1). */
+    uint32_t chroma_mask;
 
-/* Encode one frame and report how many packets it became, before any are
- * taken — the -21 pacer needs N at frame start (ADR 0026 section 2).
- *
- * Returns the packet count (>= 0) or a negative lunalux_codec_result.
- * Encoding again discards the previous frame's packets. */
-int32_t lunalux_codec_encode_begin(lunalux_codec_encoder encoder,
-                                   const lunalux_codec_frame *frame);
+    /* Bit depths this codec can be configured with, as a mask of
+     * LUNALUX_CODEC_DEPTH_*. */
+    uint32_t depth_mask;
 
-/* Copy packet `index` (0 .. count-1 from the matching `encode_begin`) into
- * `buf`, which has `cap` bytes. Returns the number of bytes written (>= 0)
- * or a negative lunalux_codec_result; LUNALUX_CODEC_ERR_SHORT_BUFFER if
- * `cap` is smaller than the packet, which `last_error` then names along with
- * the size it needed.
- *
- * Packets may be taken in any order and more than once. A packet may exceed
- * any size the host expected — a coded 32x32 block is the smallest unit a
- * packet can carry, and C-01 measured 1592 bytes against a 1200-byte request.
- * Splitting an oversized packet across datagrams is the payload format's
- * problem, not this plugin's (ADR 0026). */
-int32_t lunalux_codec_encode_take(lunalux_codec_encoder encoder, uint32_t index,
-                                  void *buf, size_t cap);
+    /* Stable machine identity, e.g. "pyrowave". ASCII, no spaces. This is
+     * what a configuration file names and what a log line prints. */
+    const char *codec_id;
 
-/* ------------------------------------------------------------------ decode */
+    /* The SDP media subtype this codec answers to, without the "video/"
+     * — "pyrowave" for `video/pyrowave`. Usually but not necessarily the
+     * same string as `codec_id`: a codec may answer to a registered
+     * subtype whose name is not its own. */
+    const char *media_subtype;
 
-/* Push one packet. Any number of times, in any order, with any subset
- * missing: the host never promises delivery or order.
- *
- * LUNALUX_CODEC_ERR_CORRUPT_PACKET means this packet was discarded and the
- * frame carries on without it. It is a counter for the host, not a failure. */
-lunalux_codec_result lunalux_codec_decode_packet(lunalux_codec_decoder decoder,
-                                                 const void *buf, size_t len);
+    /* What a human reads, e.g. "PyroWave (Metal)". */
+    const char *display_name;
 
-/* Produce the frame from whatever arrived and start a new one.
- *
- * Missing regions are filled deterministically: a missing coded block decodes
- * with its wavelet coefficients treated as zero, which reads as extra blur in
- * that block, never as a torn frame. A frame for which nothing at all arrived
- * is written as all-zero samples in every plane. Either way this call
- * produces a frame and returns; it never stalls waiting for a packet. */
-lunalux_codec_result lunalux_codec_decode_finish(lunalux_codec_decoder decoder,
-                                                 const lunalux_codec_frame *frame_out);
+    /* The plugin's own version, its spelling entirely its own business. */
+    const char *plugin_version;
 
-/* -------------------------------------------------------------- last_error */
+    /* ---- encoder ---------------------------------------------- */
 
-/* The last error on this instance, valid until the next call on it. Never
- * NULL: "" when nothing has gone wrong.
- *
- * ABI-GAP: the DRAFT writes one `last_error(instance)`. C has no common
- * instance type to spell that with, so it is one call per instance kind. */
-const char *lunalux_codec_encoder_last_error(lunalux_codec_encoder encoder);
-const char *lunalux_codec_decoder_last_error(lunalux_codec_decoder decoder);
+    /* Returns an opaque instance, or NULL (see `create_error`). */
+    lunalux_codec_encoder (*encoder_create)(const lunalux_codec_config *config);
+    /* Destroys an instance. Must tolerate NULL as a no-op, and must
+     * tolerate a handle it did not hand out — which is what makes a
+     * double destroy a no-op rather than a crash (rule 3). */
+    void (*encoder_destroy)(lunalux_codec_encoder instance);
+
+    /* Encode is two calls, because the ST 2110-21 pacer needs to know how
+     * many packets a frame will take BEFORE any of them is sent (ADR 0026
+     * decision 2). `encode_begin` does the work and reports the count;
+     * `encode_take` copies packet payloads out one at a time.
+     *
+     * Returns the packet count (>= 0) or a negative lunalux_codec_result.
+     *
+     * RULING 7: `encode_begin` reports **no per-frame byte total**. The
+     * first open question in `codec-plugin.md` is closed *no* until CBR
+     * padding produces a real caller — the sender builds its grid from the
+     * datagram count, which it derives itself. */
+    int32_t (*encode_begin)(lunalux_codec_encoder instance,
+                            const lunalux_codec_frame *frame);
+
+    /* Copies packet `index` (0 .. count-1 from the last `encode_begin`)
+     * into `buf`, which holds `cap` bytes. Returns bytes written, or
+     * LUNALUX_CODEC_ERR_SHORT_BUFFER if `cap` is too small — in which case
+     * the host may retry the same index with a bigger buffer, and
+     * `last_error` names the size it needed.
+     *
+     * Every byte written is bitstream or zero. A packet carries no
+     * uninitialised memory: padding a coded block does not fill is zeroed,
+     * because a datagram is a place process memory must never leak to
+     * (ADR 0026's 2026-09-14 consequences). */
+    int32_t (*encode_take)(lunalux_codec_encoder instance, uint32_t index,
+                           uint8_t *buf, size_t cap);
+
+    /* ---- decoder ---------------------------------------------- */
+
+    lunalux_codec_decoder (*decoder_create)(const lunalux_codec_config *config);
+    void (*decoder_destroy)(lunalux_codec_decoder instance);
+
+    /* Offers one coded packet, as produced by `encode_take` on the far
+     * end. May be called any number of times before `decode_finish`, in
+     * any order, with any number of the frame's packets MISSING — loss
+     * tolerance is contractual, not best-effort.
+     *
+     * Returns LUNALUX_CODEC_OK or a negative lunalux_codec_result. A
+     * packet the codec cannot make sense of is
+     * LUNALUX_CODEC_ERR_CORRUPT_PACKET — a counter for the host, not a
+     * failure of the frame, and never a crash. */
+    int32_t (*decode_packet)(lunalux_codec_decoder instance,
+                             const uint8_t *buf, size_t len);
+
+    /* Produces the frame from whatever packets arrived and resets the
+     * instance for the next frame.
+     *
+     * `frame_out` is a host-owned frame the plugin WRITES INTO: the host
+     * fills in kind, geometry and plane pointers/strides (or the
+     * surfaces), and the plugin puts pixels there. Regions no packet
+     * covered must be filled DETERMINISTICALLY — the same input must
+     * always give the same output — and never left as whatever was in the
+     * buffer. A torn frame is not an acceptable outcome of loss.
+     *
+     * Returns LUNALUX_CODEC_OK or a negative lunalux_codec_result. */
+    int32_t (*decode_finish)(lunalux_codec_decoder instance,
+                             lunalux_codec_frame *frame_out);
+
+    /* ---- diagnostics  (RULING 6) ------------------------------ */
+
+    /* Why the last call on this instance failed. Never NULL: "no error"
+     * is a string like any other. Valid until the next call on that
+     * instance. Two calls because C cannot spell one over two opaque
+     * instance types. */
+    const char *(*encoder_last_error)(lunalux_codec_encoder instance);
+    const char *(*decoder_last_error)(lunalux_codec_decoder instance);
+
+    /* Why the last `encoder_create`/`decoder_create` returned NULL — the
+     * one failure with no instance to hang an error off. Valid until the
+     * next create. Never NULL. */
+    const char *(*create_error)(void);
+} lunalux_codec_v1;
+
+/* The one exported symbol. Returns a pointer to a static struct that
+ * outlives the library's presence in the address space. */
+const lunalux_codec_v1 *lunalux_codec_describe_v1(void);
+
+/* The symbol's name, for a host doing the lookup by string. */
+#define LUNALUX_CODEC_DESCRIBE_SYMBOL "lunalux_codec_describe_v1"
+
+/* The signature, so a host need not spell it out to cast a `dlsym`. */
+typedef const lunalux_codec_v1 *(*lunalux_codec_describe_v1_fn)(void);
 
 #ifdef __cplusplus
-}
+} /* extern "C" */
 #endif
 
 #endif /* LUNALUX_CODEC_H */

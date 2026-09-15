@@ -1,9 +1,11 @@
 /* lunalux-codec-probe — the minimal host.
  *
  * It reaches the plugin the only way a real host does: dlopen the `.dylib`,
- * dlsym `lunalux_codec_describe_v1`, validate what comes back, and find every
- * other entry point by name. Nothing here links the plugin, so a symbol that
- * is not exported is a failure here rather than a surprise in the engine.
+ * dlsym `lunalux_codec_describe_v1` — **once, and it is the only symbol
+ * looked up** (ruling 2) — validate what comes back, and reach every other
+ * entry point through the function pointers in the struct it returns.
+ * Nothing here links the plugin, so an entry point the vtable does not
+ * carry is a failure here rather than a surprise in the engine.
  *
  * Subcommands:
  *   describe    print and validate the describe struct
@@ -11,6 +13,8 @@
  *   roundtrip   encode -> decode, error floor and timing, both frame paths
  *   loss        drop every Nth packet; the contracted fill, never a crash
  *   golden      a known answer for this build's bitstream
+ *   determinism the same frame encoded three times is the same wire bytes
+ *   chroma422   a 4:2:2 frame through a 4:4:4 codec, at the quality floor
  *
  * Every run is bounded: no subcommand encodes more frames than it was asked
  * for, and the defaults are tens of frames, not thousands (45 s cap).
@@ -31,21 +35,15 @@
 
 /* ------------------------------------------------------------ the symbols */
 
+/* The loaded plugin: the library, and the one struct it handed back.
+ *
+ * `v` is a copy rather than a pointer into the library's data, matching what
+ * the engine's host does — the ABI promises static lifetime, and copying
+ * means nothing here holds a pointer into a library it might close. */
 typedef struct api
 {
 	void *handle;
-	const lunalux_codec_describe *(*describe)(void);
-	const char *(*create_error)(void);
-	lunalux_codec_encoder (*encoder_create)(const lunalux_codec_config *);
-	void (*encoder_destroy)(lunalux_codec_encoder);
-	lunalux_codec_decoder (*decoder_create)(const lunalux_codec_config *);
-	void (*decoder_destroy)(lunalux_codec_decoder);
-	int32_t (*encode_begin)(lunalux_codec_encoder, const lunalux_codec_frame *);
-	int32_t (*encode_take)(lunalux_codec_encoder, uint32_t, void *, size_t);
-	lunalux_codec_result (*decode_packet)(lunalux_codec_decoder, const void *, size_t);
-	lunalux_codec_result (*decode_finish)(lunalux_codec_decoder, const lunalux_codec_frame *);
-	const char *(*encoder_last_error)(lunalux_codec_encoder);
-	const char *(*decoder_last_error)(lunalux_codec_decoder);
+	lunalux_codec_v1 v;
 } api;
 
 static int g_failures;
@@ -69,12 +67,11 @@ static void check(bool ok, const char *what)
 		fail("%s", what);
 }
 
-#define LOAD(field, name)                                                       \
+#define NEED(field)                                                             \
 	do {                                                                        \
-		*(void **)(&out->field) = dlsym(out->handle, name);                     \
-		if (!out->field)                                                        \
+		if (!out->v.field)                                                      \
 		{                                                                       \
-			fprintf(stderr, "plugin does not export %s\n", name);               \
+			fprintf(stderr, "the plugin's vtable leaves %s null\n", #field);    \
 			return false;                                                       \
 		}                                                                       \
 	} while (0)
@@ -89,18 +86,44 @@ static bool api_open(api *out, const char *path)
 		return false;
 	}
 
-	LOAD(describe, "lunalux_codec_describe_v1");
-	LOAD(create_error, "lunalux_codec_create_error");
-	LOAD(encoder_create, "lunalux_codec_encoder_create");
-	LOAD(encoder_destroy, "lunalux_codec_encoder_destroy");
-	LOAD(decoder_create, "lunalux_codec_decoder_create");
-	LOAD(decoder_destroy, "lunalux_codec_decoder_destroy");
-	LOAD(encode_begin, "lunalux_codec_encode_begin");
-	LOAD(encode_take, "lunalux_codec_encode_take");
-	LOAD(decode_packet, "lunalux_codec_decode_packet");
-	LOAD(decode_finish, "lunalux_codec_decode_finish");
-	LOAD(encoder_last_error, "lunalux_codec_encoder_last_error");
-	LOAD(decoder_last_error, "lunalux_codec_decoder_last_error");
+	lunalux_codec_describe_v1_fn describe =
+		(lunalux_codec_describe_v1_fn)dlsym(out->handle, LUNALUX_CODEC_DESCRIBE_SYMBOL);
+	if (!describe)
+	{
+		fprintf(stderr, "plugin does not export %s\n", LUNALUX_CODEC_DESCRIBE_SYMBOL);
+		return false;
+	}
+
+	const lunalux_codec_v1 *v = describe();
+	if (!v)
+	{
+		fprintf(stderr, "%s returned null\n", LUNALUX_CODEC_DESCRIBE_SYMBOL);
+		return false;
+	}
+
+	/* Version before any other field is read for meaning, exactly as the
+	 * engine's host does: a struct from a version we do not speak has no
+	 * fields whose meaning we may assume. */
+	if (v->abi_version != LUNALUX_CODEC_ABI_VERSION)
+	{
+		fprintf(stderr, "plugin speaks ABI version %u, this probe speaks %u\n",
+		        v->abi_version, (unsigned)LUNALUX_CODEC_ABI_VERSION);
+		return false;
+	}
+
+	out->v = *v;
+
+	NEED(encoder_create);
+	NEED(encoder_destroy);
+	NEED(encode_begin);
+	NEED(encode_take);
+	NEED(decoder_create);
+	NEED(decoder_destroy);
+	NEED(decode_packet);
+	NEED(decode_finish);
+	NEED(encoder_last_error);
+	NEED(decoder_last_error);
+	NEED(create_error);
 	return true;
 }
 
@@ -228,13 +251,23 @@ static uint32_t load_code(const uint8_t *row, int x, int bytes_per_sample)
 	return row[x];
 }
 
-static bool picture_make(picture *pic, int width, int height, bool is444, int depth)
+/* A picture in a named chroma structure.
+ *
+ * 4:2:2 joined the ABI at ruling 1, and it is the structure this engine's
+ * wire actually carries: chroma at half the horizontal rate, every line
+ * kept. The sampling below is against the luma raster in all three cases,
+ * so the same picture comes out and a comparison across structures is a
+ * comparison of the codec rather than of two different images. */
+static bool picture_make_chroma(picture *pic, int width, int height, uint32_t chroma, int depth)
 {
+	const bool is444 = chroma == LUNALUX_CODEC_CHROMA_444;
+	const bool is420 = chroma == LUNALUX_CODEC_CHROMA_420;
+
 	memset(pic, 0, sizeof(*pic));
 	pic->width = width;
 	pic->height = height;
 	pic->chroma_width = is444 ? width : width / 2;
-	pic->chroma_height = is444 ? height : height / 2;
+	pic->chroma_height = is420 ? height / 2 : height;
 	pic->bytes_per_sample = depth > 8 ? 2 : 1;
 	pic->max_code = (1 << depth) - 1;
 
@@ -265,9 +298,9 @@ static bool picture_make(picture *pic, int width, int height, bool is444, int de
 		for (int y = 0; y < pic->chroma_height; y++)
 		{
 			uint8_t *row = pic->plane[c] + (size_t)y * pic->stride[c];
-			/* Sampled against the luma raster so 4:2:0 and 4:4:4 show the
-			 * same picture rather than two different ones. */
-			const int ly = is444 ? y : y * 2;
+			/* Sampled against the luma raster so every structure shows the
+			 * same picture rather than three different ones. */
+			const int ly = is420 ? y * 2 : y;
 			for (int x = 0; x < pic->chroma_width; x++)
 			{
 				const int lx = is444 ? x : x * 2;
@@ -278,6 +311,13 @@ static bool picture_make(picture *pic, int width, int height, bool is444, int de
 	}
 
 	return true;
+}
+
+static bool picture_make(picture *pic, int width, int height, bool is444, int depth)
+{
+	return picture_make_chroma(pic, width, height,
+	                           is444 ? LUNALUX_CODEC_CHROMA_444 : LUNALUX_CODEC_CHROMA_420,
+	                           depth);
 }
 
 /* ----------------------------------------------------------- IOSurface -- */
@@ -442,11 +482,11 @@ static bool packets_take(const api *a, lunalux_codec_encoder enc, int count,
 	for (int i = 0; i < count; i++)
 	{
 		out->offset[i] = PROBE_PACKET_CAP * (size_t)i;
-		int32_t len = a->encode_take(enc, (uint32_t)i, out->data + out->offset[i],
+		int32_t len = a->v.encode_take(enc, (uint32_t)i, out->data + out->offset[i],
 		                             PROBE_PACKET_CAP);
 		if (len < 0)
 		{
-			fail("encode_take(%d) returned %d: %s", i, len, a->encoder_last_error(enc));
+			fail("encode_take(%d) returned %d: %s", i, len, a->v.encoder_last_error(enc));
 			packets_free(out);
 			return false;
 		}
@@ -462,7 +502,7 @@ static bool packets_take(const api *a, lunalux_codec_encoder enc, int count,
 
 /* -------------------------------------------------------------- describe */
 
-static bool validate_describe(const lunalux_codec_describe *d)
+static bool validate_describe(const lunalux_codec_v1 *d)
 {
 	bool ok = true;
 
@@ -471,19 +511,20 @@ static bool validate_describe(const lunalux_codec_describe *d)
 	printf("  abi_version     %u\n", d->abi_version);
 	printf("  codec_id        %s\n", d->codec_id ? d->codec_id : "(null)");
 	printf("  media_subtype   %s\n", d->media_subtype ? d->media_subtype : "(null)");
-	printf("  human_name      %s\n", d->human_name ? d->human_name : "(null)");
+	printf("  display_name    %s\n", d->display_name ? d->display_name : "(null)");
 	printf("  plugin_version  %s\n", d->plugin_version ? d->plugin_version : "(null)");
 	printf("  capabilities    0x%x%s%s%s%s\n", d->capabilities,
 	       (d->capabilities & LUNALUX_CODEC_CAP_ENCODE) ? " encode" : "",
 	       (d->capabilities & LUNALUX_CODEC_CAP_DECODE) ? " decode" : "",
 	       (d->capabilities & LUNALUX_CODEC_CAP_SURFACE) ? " iosurface" : "",
 	       (d->capabilities & LUNALUX_CODEC_CAP_HOST_PLANES) ? " host-planes" : "");
-	printf("  chroma_mask     0x%x%s%s\n", d->chroma_mask,
-	       (d->chroma_mask & LUNALUX_CODEC_CHROMA_BIT_420) ? " 420" : "",
-	       (d->chroma_mask & LUNALUX_CODEC_CHROMA_BIT_444) ? " 444" : "");
+	printf("  chroma_mask     0x%x%s%s%s\n", d->chroma_mask,
+	       (d->chroma_mask & LUNALUX_CODEC_CHROMA_420) ? " 420" : "",
+	       (d->chroma_mask & LUNALUX_CODEC_CHROMA_444) ? " 444" : "",
+	       (d->chroma_mask & LUNALUX_CODEC_CHROMA_422) ? " 422" : "");
 	printf("  depth_mask      0x%x%s%s\n", d->depth_mask,
-	       (d->depth_mask & LUNALUX_CODEC_DEPTH_BIT_8) ? " 8" : "",
-	       (d->depth_mask & LUNALUX_CODEC_DEPTH_BIT_10) ? " 10" : "");
+	       (d->depth_mask & LUNALUX_CODEC_DEPTH_8) ? " 8" : "",
+	       (d->depth_mask & LUNALUX_CODEC_DEPTH_10) ? " 10" : "");
 
 	/* A host that finds an ABI version it does not speak skips the plugin and
 	 * says so; this is that check, standing in for the host's. */
@@ -494,7 +535,7 @@ static bool validate_describe(const lunalux_codec_describe *d)
 	{ fail("codec_id is not \"pyrowave\""); ok = false; }
 	if (!d->media_subtype || strcmp(d->media_subtype, "pyrowave") != 0)
 	{ fail("media_subtype is not \"pyrowave\" (ADR 0026: video/pyrowave)"); ok = false; }
-	if (!d->human_name || !*d->human_name) { fail("human_name is empty"); ok = false; }
+	if (!d->display_name || !*d->display_name) { fail("display_name is empty"); ok = false; }
 	if (!d->plugin_version || !*d->plugin_version) { fail("plugin_version is empty"); ok = false; }
 
 	const uint32_t want = LUNALUX_CODEC_CAP_ENCODE | LUNALUX_CODEC_CAP_DECODE |
@@ -502,12 +543,53 @@ static bool validate_describe(const lunalux_codec_describe *d)
 	if ((d->capabilities & want) != want)
 	{ fail("capabilities 0x%x is missing one of encode/decode/iosurface/host-planes", d->capabilities); ok = false; }
 
-	if (!(d->chroma_mask & LUNALUX_CODEC_CHROMA_BIT_444)) { fail("444 not declared"); ok = false; }
-	if (!(d->chroma_mask & LUNALUX_CODEC_CHROMA_BIT_420)) { fail("420 not declared"); ok = false; }
-	if (!(d->depth_mask & LUNALUX_CODEC_DEPTH_BIT_10)) { fail("10-bit not declared"); ok = false; }
-	if (!(d->depth_mask & LUNALUX_CODEC_DEPTH_BIT_8)) { fail("8-bit not declared"); ok = false; }
+	if (!(d->chroma_mask & LUNALUX_CODEC_CHROMA_444)) { fail("444 not declared"); ok = false; }
+	if (!(d->chroma_mask & LUNALUX_CODEC_CHROMA_420)) { fail("420 not declared"); ok = false; }
+	/* Ruling 1: the frames this engine has are 4:2:2, and a plugin that does
+	 * not advertise it will be refused every one of them by the host. */
+	if (!(d->chroma_mask & LUNALUX_CODEC_CHROMA_422)) { fail("422 not declared"); ok = false; }
+	if (!(d->depth_mask & LUNALUX_CODEC_DEPTH_10)) { fail("10-bit not declared"); ok = false; }
+	if (!(d->depth_mask & LUNALUX_CODEC_DEPTH_8)) { fail("8-bit not declared"); ok = false; }
 
 	return ok;
+}
+
+/* ---------------------------------------------------- the reconciled ABI */
+
+/* The depth mask bit for a number of bits, and back.
+ *
+ * C-03's provisional header carried `bit_depth` as a literal 8 or 10; the
+ * reconciled one carries a `LUNALUX_CODEC_DEPTH_*` bit, like `chroma`. This
+ * probe still talks about depth in bits on its command line, so the two
+ * meet here rather than at twenty call sites. */
+static uint32_t depth_bit(int bits)
+{
+	return bits >= 10 ? LUNALUX_CODEC_DEPTH_10 : LUNALUX_CODEC_DEPTH_8;
+}
+
+static int depth_bits(uint32_t bit)
+{
+	return bit == LUNALUX_CODEC_DEPTH_10 ? 10 : 8;
+}
+
+/* A frame carrying the geometry this config implies.
+ *
+ * Since C-04 a frame says what it is — extent, chroma, depth, plane count
+ * (ruling 1 for the chroma, and the rest so a plugin can check rather than
+ * assume). A construction site that filled in only planes and strides would
+ * now be handing over a 0x0 frame, so every site goes through here. */
+static lunalux_codec_frame frame_of(const lunalux_codec_config *c, uint32_t kind,
+                                    uint32_t chroma)
+{
+	lunalux_codec_frame f;
+	memset(&f, 0, sizeof(f));
+	f.kind = kind;
+	f.width = c->width;
+	f.height = c->height;
+	f.chroma = chroma;
+	f.depth = c->depth;
+	f.plane_count = (kind == LUNALUX_CODEC_FRAME_HOST_PLANES) ? 3 : 0;
+	return f;
 }
 
 /* ------------------------------------------------------------- landmines */
@@ -517,8 +599,8 @@ static lunalux_codec_config good_config(void)
 	lunalux_codec_config c = {
 		.width = 640, .height = 360,
 		.chroma = LUNALUX_CODEC_CHROMA_444,
-		.bit_depth = 10,
-		.bits_per_pixel_x1000 = 4000,
+		.depth = LUNALUX_CODEC_DEPTH_10,
+		.bpp_x1000 = 4000,
 		.frame_rate_num = 60, .frame_rate_den = 1,
 	};
 	return c;
@@ -526,14 +608,14 @@ static lunalux_codec_config good_config(void)
 
 static void refuse_config(const api *a, lunalux_codec_config c, const char *what)
 {
-	lunalux_codec_encoder enc = a->encoder_create(&c);
+	lunalux_codec_encoder enc = a->v.encoder_create(&c);
 	if (enc)
 	{
 		fail("encoder_create accepted %s", what);
-		a->encoder_destroy(enc);
+		a->v.encoder_destroy(enc);
 		return;
 	}
-	const char *why = a->create_error();
+	const char *why = a->v.create_error();
 	if (!why || !*why)
 	{
 		fail("encoder_create refused %s without saying why", what);
@@ -547,139 +629,155 @@ static int cmd_landmines(const api *a)
 	printf("landmines\n");
 
 	/* --- creates that must be refused, each by name --------------------- */
-	check(a->encoder_create(NULL) == NULL, "encoder_create(NULL) returns NULL");
-	check(a->decoder_create(NULL) == NULL, "decoder_create(NULL) returns NULL");
-	check(a->create_error() && *a->create_error(), "create_error says why");
+	check(a->v.encoder_create(NULL) == NULL, "encoder_create(NULL) returns NULL");
+	check(a->v.decoder_create(NULL) == NULL, "decoder_create(NULL) returns NULL");
+	check(a->v.create_error() && *a->v.create_error(), "create_error says why");
 
 	lunalux_codec_config c;
 	c = good_config(); c.width = 0;            refuse_config(a, c, "width 0");
 	c = good_config(); c.height = 100000;      refuse_config(a, c, "height past the 14-bit limit");
-	c = good_config(); c.bit_depth = 9;        refuse_config(a, c, "bit_depth 9");
-	c = good_config(); c.chroma = (lunalux_codec_chroma)7;
-	                                           refuse_config(a, c, "an unknown chroma value");
-	c = good_config(); c.bits_per_pixel_x1000 = 0;
-	                                           refuse_config(a, c, "0 bits per pixel");
+	c = good_config(); c.depth = 9;            refuse_config(a, c, "a depth that is no bit");
+	c = good_config(); c.chroma = 7;           refuse_config(a, c, "an unknown chroma value");
+	/* Ruling 1: 4:2:2 is a chroma a FRAME may be in, and this codec says so
+	 * in `chroma_mask` — but its bitstream has one chroma bit and 4:2:2 is
+	 * not one of the two. Configuring it is refused, and the refusal has to
+	 * say what to do instead rather than reading as a contradiction of
+	 * `chroma_mask`. */
+	c = good_config(); c.chroma = LUNALUX_CODEC_CHROMA_422;
+	                                           refuse_config(a, c, "4:2:2 as the codec's own chroma");
 	c = good_config(); c.frame_rate_den = 0;   refuse_config(a, c, "frame_rate_den 0");
 	c = good_config(); c.chroma = LUNALUX_CODEC_CHROMA_420; c.width = 641;
 	                                           refuse_config(a, c, "odd width at 4:2:0");
 
 	/* --- calls on handles that are not ours ----------------------------- */
 	lunalux_codec_frame dummy = { 0 };
-	check(a->encode_begin(NULL, &dummy) == LUNALUX_CODEC_ERR_BAD_HANDLE,
+	check(a->v.encode_begin(NULL, &dummy) == LUNALUX_CODEC_ERR_BAD_HANDLE,
 	      "encode_begin(NULL) is ERR_BAD_HANDLE, not a crash");
-	check(a->encode_take(NULL, 0, &dummy, sizeof(dummy)) == LUNALUX_CODEC_ERR_BAD_HANDLE,
+	check(a->v.encode_take(NULL, 0, (uint8_t *)&dummy, sizeof(dummy)) == LUNALUX_CODEC_ERR_BAD_HANDLE,
 	      "encode_take(NULL) is ERR_BAD_HANDLE");
-	check(a->decode_packet(NULL, "x", 1) == LUNALUX_CODEC_ERR_BAD_HANDLE,
+	check(a->v.decode_packet(NULL, (const uint8_t *)"x", 1) == LUNALUX_CODEC_ERR_BAD_HANDLE,
 	      "decode_packet(NULL) is ERR_BAD_HANDLE");
-	check(a->decode_finish(NULL, &dummy) == LUNALUX_CODEC_ERR_BAD_HANDLE,
+	check(a->v.decode_finish(NULL, &dummy) == LUNALUX_CODEC_ERR_BAD_HANDLE,
 	      "decode_finish(NULL) is ERR_BAD_HANDLE");
 
 	/* A pointer we never handed out. Refused by lookup, never dereferenced. */
 	long stranger_storage = 0;
 	lunalux_codec_encoder stranger = (lunalux_codec_encoder)&stranger_storage;
-	check(a->encode_begin(stranger, &dummy) == LUNALUX_CODEC_ERR_BAD_HANDLE,
+	check(a->v.encode_begin(stranger, &dummy) == LUNALUX_CODEC_ERR_BAD_HANDLE,
 	      "a pointer the plugin never handed out is ERR_BAD_HANDLE");
-	check(strcmp(a->encoder_last_error(stranger), "") != 0,
+	check(strcmp(a->v.encoder_last_error(stranger), "") != 0,
 	      "last_error on a stranger's handle says so instead of reading it");
 
 	/* Destroying nothing, and destroying twice, are both no-ops. */
-	a->encoder_destroy(NULL);
-	a->decoder_destroy(NULL);
-	a->encoder_destroy(stranger);
+	a->v.encoder_destroy(NULL);
+	a->v.decoder_destroy(NULL);
+	a->v.encoder_destroy(stranger);
 	printf("  ok    destroy(NULL) and destroy(stranger) are no-ops\n");
 
 	/* --- a live encoder, misused --------------------------------------- */
 	c = good_config();
-	lunalux_codec_encoder enc = a->encoder_create(&c);
+	lunalux_codec_encoder enc = a->v.encoder_create(&c);
 	if (!enc)
 	{
-		fail("encoder_create refused a good config: %s", a->create_error());
+		fail("encoder_create refused a good config: %s", a->v.create_error());
 		return 1;
 	}
 
-	check(a->encode_take(enc, 0, &dummy, sizeof(dummy)) == LUNALUX_CODEC_ERR_SEQUENCE,
+	check(a->v.encode_take(enc, 0, (uint8_t *)&dummy, sizeof(dummy)) == LUNALUX_CODEC_ERR_SEQUENCE,
 	      "encode_take before encode_begin is ERR_SEQUENCE");
-	check(a->encode_begin(enc, NULL) == LUNALUX_CODEC_ERR_NULL_ARG,
+	check(a->v.encode_begin(enc, NULL) == LUNALUX_CODEC_ERR_NULL_ARG,
 	      "encode_begin(frame=NULL) is ERR_NULL_ARG");
 
-	lunalux_codec_frame bad_kind = { .surface_kind = (lunalux_codec_surface_kind)99 };
-	check(a->encode_begin(enc, &bad_kind) == LUNALUX_CODEC_ERR_UNSUPPORTED,
-	      "an unknown surface_kind is ERR_UNSUPPORTED");
+	lunalux_codec_frame bad_kind = frame_of(&c, 99, LUNALUX_CODEC_CHROMA_444);
+	check(a->v.encode_begin(enc, &bad_kind) == LUNALUX_CODEC_ERR_UNSUPPORTED,
+	      "an unknown frame kind is ERR_UNSUPPORTED");
 
-	lunalux_codec_frame no_planes = { .surface_kind = LUNALUX_CODEC_SURFACE_NONE };
-	check(a->encode_begin(enc, &no_planes) == LUNALUX_CODEC_ERR_NULL_ARG,
+	/* Ruling 1's refusal, from the plugin's side of the line. The host
+	 * refuses this too, and both should: a plugin is not entitled to assume
+	 * its host checked. */
+	lunalux_codec_frame bad_chroma =
+		frame_of(&c, LUNALUX_CODEC_FRAME_HOST_PLANES, LUNALUX_CODEC_CHROMA_420);
+	check(a->v.encode_begin(enc, &bad_chroma) == LUNALUX_CODEC_ERR_UNSUPPORTED,
+	      "a 4:2:0 frame into a 4:4:4 codec is ERR_UNSUPPORTED");
+	printf("        said: %s\n", a->v.encoder_last_error(enc));
+
+	lunalux_codec_frame no_planes =
+		frame_of(&c, LUNALUX_CODEC_FRAME_HOST_PLANES, LUNALUX_CODEC_CHROMA_444);
+	check(a->v.encode_begin(enc, &no_planes) == LUNALUX_CODEC_ERR_NULL_ARG,
 	      "host-planes frame with null planes is ERR_NULL_ARG");
 
 	picture pic;
-	if (!picture_make(&pic, c.width, c.height, true, c.bit_depth))
+	if (!picture_make(&pic, c.width, c.height, true, depth_bits(c.depth)))
 	{
 		fail("out of memory building the test picture");
-		a->encoder_destroy(enc);
+		a->v.encoder_destroy(enc);
 		return 1;
 	}
 
 	/* A stride one byte short of a row, which is the mistake a host makes
 	 * when it forgets a plane is 16-bit. It must fail, and say so by name. */
-	lunalux_codec_frame short_stride = { .surface_kind = LUNALUX_CODEC_SURFACE_NONE };
+	lunalux_codec_frame short_stride =
+		frame_of(&c, LUNALUX_CODEC_FRAME_HOST_PLANES, LUNALUX_CODEC_CHROMA_444);
 	for (int i = 0; i < 3; i++)
 	{
 		short_stride.planes[i] = pic.plane[i];
 		short_stride.strides[i] = pic.stride[i];
 	}
 	short_stride.strides[1] -= 1;
-	check(a->encode_begin(enc, &short_stride) == LUNALUX_CODEC_ERR_SHORT_BUFFER,
+	check(a->v.encode_begin(enc, &short_stride) == LUNALUX_CODEC_ERR_SHORT_BUFFER,
 	      "a short stride is ERR_SHORT_BUFFER");
-	printf("        said: %s\n", a->encoder_last_error(enc));
-	check(strstr(a->encoder_last_error(enc), "strides[1]") != NULL,
+	printf("        said: %s\n", a->v.encoder_last_error(enc));
+	check(strstr(a->v.encoder_last_error(enc), "strides[1]") != NULL,
 	      "and it names the field that was wrong");
 
 	/* A real frame, so the take-side landmines have packets to trip on. */
-	lunalux_codec_frame frame = { .surface_kind = LUNALUX_CODEC_SURFACE_NONE };
+	lunalux_codec_frame frame =
+		frame_of(&c, LUNALUX_CODEC_FRAME_HOST_PLANES, LUNALUX_CODEC_CHROMA_444);
 	for (int i = 0; i < 3; i++)
 	{
 		frame.planes[i] = pic.plane[i];
 		frame.strides[i] = pic.stride[i];
 	}
 
-	int32_t count = a->encode_begin(enc, &frame);
+	int32_t count = a->v.encode_begin(enc, &frame);
 	if (count < 0)
 	{
-		fail("encode_begin on a good frame returned %d: %s", count, a->encoder_last_error(enc));
+		fail("encode_begin on a good frame returned %d: %s", count, a->v.encoder_last_error(enc));
 		picture_free(&pic);
-		a->encoder_destroy(enc);
+		a->v.encoder_destroy(enc);
 		return 1;
 	}
 	printf("  ok    encode_begin reported %d packets before any were taken\n", count);
 
-	check(a->encode_take(enc, (uint32_t)count, &dummy, sizeof(dummy)) == LUNALUX_CODEC_ERR_RANGE,
+	check(a->v.encode_take(enc, (uint32_t)count, (uint8_t *)&dummy, sizeof(dummy)) == LUNALUX_CODEC_ERR_RANGE,
 	      "a packet index past the count is ERR_RANGE");
-	check(a->encode_take(enc, 0, NULL, 1024) == LUNALUX_CODEC_ERR_NULL_ARG,
+	check(a->v.encode_take(enc, 0, NULL, 1024) == LUNALUX_CODEC_ERR_NULL_ARG,
 	      "encode_take(buf=NULL) is ERR_NULL_ARG");
 
 	uint8_t tiny[4];
-	check(a->encode_take(enc, 0, tiny, sizeof(tiny)) == LUNALUX_CODEC_ERR_SHORT_BUFFER,
+	check(a->v.encode_take(enc, 0, tiny, sizeof(tiny)) == LUNALUX_CODEC_ERR_SHORT_BUFFER,
 	      "a buffer smaller than the packet is ERR_SHORT_BUFFER");
-	printf("        said: %s\n", a->encoder_last_error(enc));
-	check(strstr(a->encoder_last_error(enc), "bytes, buffer has 4") != NULL,
+	printf("        said: %s\n", a->v.encoder_last_error(enc));
+	check(strstr(a->v.encoder_last_error(enc), "bytes, buffer has 4") != NULL,
 	      "and it names both sizes");
 
 	/* --- a live decoder, misused --------------------------------------- */
-	lunalux_codec_decoder dec = a->decoder_create(&c);
+	lunalux_codec_decoder dec = a->v.decoder_create(&c);
 	if (!dec)
 	{
-		fail("decoder_create refused a good config: %s", a->create_error());
+		fail("decoder_create refused a good config: %s", a->v.create_error());
 		picture_free(&pic);
-		a->encoder_destroy(enc);
+		a->v.encoder_destroy(enc);
 		return 1;
 	}
 
-	check(a->decode_packet(dec, NULL, 10) == LUNALUX_CODEC_ERR_NULL_ARG,
+	check(a->v.decode_packet(dec, NULL, 10) == LUNALUX_CODEC_ERR_NULL_ARG,
 	      "decode_packet(buf=NULL) is ERR_NULL_ARG");
-	check(a->decode_packet(dec, "x", 0) == LUNALUX_CODEC_ERR_CORRUPT_PACKET,
+	check(a->v.decode_packet(dec, (const uint8_t *)"x", 0) == LUNALUX_CODEC_ERR_CORRUPT_PACKET,
 	      "a zero-length packet is ERR_CORRUPT_PACKET, not a crash");
 
 	const uint8_t garbage[64] = { 0xde, 0xad, 0xbe, 0xef };
-	lunalux_codec_result garbage_result = a->decode_packet(dec, garbage, sizeof(garbage));
+	int32_t garbage_result = a->v.decode_packet(dec, garbage, sizeof(garbage));
 	check(garbage_result == LUNALUX_CODEC_ERR_CORRUPT_PACKET,
 	      "a garbage packet is ERR_CORRUPT_PACKET");
 
@@ -688,25 +786,26 @@ static int cmd_landmines(const api *a)
 	{
 		fail("out of memory for the decode output");
 		picture_free(&pic);
-		a->decoder_destroy(dec);
-		a->encoder_destroy(enc);
+		a->v.decoder_destroy(dec);
+		a->v.encoder_destroy(enc);
 		return 1;
 	}
 
-	lunalux_codec_frame out_frame = { .surface_kind = LUNALUX_CODEC_SURFACE_NONE };
+	lunalux_codec_frame out_frame =
+		frame_of(&c, LUNALUX_CODEC_FRAME_HOST_PLANES, LUNALUX_CODEC_CHROMA_444);
 	for (int i = 0; i < 3; i++)
 	{
 		out_frame.planes[i] = out.plane[i];
 		out_frame.strides[i] = out.stride[i];
 	}
 
-	check(a->decode_finish(dec, NULL) == LUNALUX_CODEC_ERR_NULL_ARG,
+	check(a->v.decode_finish(dec, NULL) == LUNALUX_CODEC_ERR_NULL_ARG,
 	      "decode_finish(frame_out=NULL) is ERR_NULL_ARG");
 
 	/* Nothing survived the garbage, so this is the "no packets arrived" case:
 	 * it must produce the documented fill and return, not wait. */
 	memset(out.plane[0], 0xAA, out.bytes[0]);
-	check(a->decode_finish(dec, &out_frame) == LUNALUX_CODEC_OK,
+	check(a->v.decode_finish(dec, &out_frame) == LUNALUX_CODEC_OK,
 	      "decode_finish with nothing pushed still produces a frame");
 	bool zeroed = true;
 	for (size_t i = 0; i < out.bytes[0]; i++)
@@ -714,15 +813,15 @@ static int cmd_landmines(const api *a)
 	check(zeroed, "and the frame is the documented zero fill");
 
 	/* --- the double destroy -------------------------------------------- */
-	a->encoder_destroy(enc);
-	a->encoder_destroy(enc);   /* the landmine: the same pointer, twice */
-	a->decoder_destroy(dec);
-	a->decoder_destroy(dec);
+	a->v.encoder_destroy(enc);
+	a->v.encoder_destroy(enc);   /* the landmine: the same pointer, twice */
+	a->v.decoder_destroy(dec);
+	a->v.decoder_destroy(dec);
 	printf("  ok    destroying the same encoder and decoder twice is a no-op\n");
 
-	check(a->encode_begin(enc, &frame) == LUNALUX_CODEC_ERR_BAD_HANDLE,
+	check(a->v.encode_begin(enc, &frame) == LUNALUX_CODEC_ERR_BAD_HANDLE,
 	      "a destroyed encoder handle is ERR_BAD_HANDLE, not a use-after-free");
-	check(a->decode_finish(dec, &out_frame) == LUNALUX_CODEC_ERR_BAD_HANDLE,
+	check(a->v.decode_finish(dec, &out_frame) == LUNALUX_CODEC_ERR_BAD_HANDLE,
 	      "a destroyed decoder handle is ERR_BAD_HANDLE");
 
 	plane_set_free(&out);
@@ -749,15 +848,15 @@ typedef struct options
 /* One encode/decode cycle. `drop_every` > 0 withholds every Nth packet from
  * the decoder, which is how loss is injected without a network. */
 static bool cycle(const api *a, lunalux_codec_encoder enc, lunalux_codec_decoder dec,
-                  const lunalux_codec_frame *in, const lunalux_codec_frame *out,
+                  const lunalux_codec_frame *in, lunalux_codec_frame *out,
                   size_t boundary, int drop_every,
                   double *encode_ms, double *decode_ms, packets *pk, int *dropped)
 {
 	const uint64_t t0 = mach_absolute_time();
-	const int32_t count = a->encode_begin(enc, in);
+	const int32_t count = a->v.encode_begin(enc, in);
 	if (count < 0)
 	{
-		fail("encode_begin returned %d: %s", count, a->encoder_last_error(enc));
+		fail("encode_begin returned %d: %s", count, a->v.encoder_last_error(enc));
 		return false;
 	}
 	/* The packet count is the sender's to know at frame start; taking the
@@ -776,20 +875,20 @@ static bool cycle(const api *a, lunalux_codec_encoder enc, lunalux_codec_decoder
 			(*dropped)++;
 			continue;
 		}
-		lunalux_codec_result r = a->decode_packet(dec, pk->data + pk->offset[i], pk->size[i]);
+		int32_t r = a->v.decode_packet(dec, pk->data + pk->offset[i], pk->size[i]);
 		if (r != LUNALUX_CODEC_OK)
 		{
-			fail("decode_packet(%d) returned %d: %s", i, r, a->decoder_last_error(dec));
+			fail("decode_packet(%d) returned %d: %s", i, r, a->v.decoder_last_error(dec));
 			return false;
 		}
 	}
 
 	const uint64_t t1 = mach_absolute_time();
-	lunalux_codec_result r = a->decode_finish(dec, out);
+	int32_t r = a->v.decode_finish(dec, out);
 	*decode_ms = ms_since(t1);
 	if (r != LUNALUX_CODEC_OK)
 	{
-		fail("decode_finish returned %d: %s", r, a->decoder_last_error(dec));
+		fail("decode_finish returned %d: %s", r, a->v.decoder_last_error(dec));
 		return false;
 	}
 	return true;
@@ -808,19 +907,19 @@ static int run_roundtrip(const api *a, const options *o)
 	lunalux_codec_config config = {
 		.width = o->width, .height = o->height,
 		.chroma = o->is444 ? LUNALUX_CODEC_CHROMA_444 : LUNALUX_CODEC_CHROMA_420,
-		.bit_depth = o->depth,
-		.bits_per_pixel_x1000 = o->bpp_x1000,
+		.depth = depth_bit(o->depth),
+		.bpp_x1000 = o->bpp_x1000,
 		.frame_rate_num = 60, .frame_rate_den = 1,
 	};
 
-	lunalux_codec_encoder enc = a->encoder_create(&config);
-	if (!enc) { fail("encoder_create: %s", a->create_error()); picture_free(&pic); return 1; }
+	lunalux_codec_encoder enc = a->v.encoder_create(&config);
+	if (!enc) { fail("encoder_create: %s", a->v.create_error()); picture_free(&pic); return 1; }
 
-	lunalux_codec_decoder dec = a->decoder_create(&config);
+	lunalux_codec_decoder dec = a->v.decoder_create(&config);
 	if (!dec)
 	{
-		fail("decoder_create: %s", a->create_error());
-		a->encoder_destroy(enc);
+		fail("decoder_create: %s", a->v.create_error());
+		a->v.encoder_destroy(enc);
 		picture_free(&pic);
 		return 1;
 	}
@@ -830,14 +929,22 @@ static int run_roundtrip(const api *a, const options *o)
 
 	IOSurfaceRef in_surface[3] = { NULL, NULL, NULL };
 	IOSurfaceRef out_surface[3] = { NULL, NULL, NULL };
-	lunalux_codec_frame in_frame = { 0 };
-	lunalux_codec_frame out_frame = { 0 };
+	/* The frame says what it is (ruling 1 for the chroma; the extent and
+	 * depth so the plugin can check rather than assume). Both directions
+	 * carry the codec's own chroma here — the 4:2:2 crossing has its own
+	 * subcommand. */
+	lunalux_codec_frame in_frame =
+		frame_of(&config, LUNALUX_CODEC_FRAME_HOST_PLANES, config.chroma);
+	lunalux_codec_frame out_frame =
+		frame_of(&config, LUNALUX_CODEC_FRAME_HOST_PLANES, config.chroma);
 	plane_set out_planes = { .plane = { NULL }, .stride = { 0 }, .bytes = { 0 } };
 
 	if (o->use_surface)
 	{
-		in_frame.surface_kind = LUNALUX_CODEC_SURFACE_IOSURFACE;
-		out_frame.surface_kind = LUNALUX_CODEC_SURFACE_IOSURFACE;
+		in_frame.kind = LUNALUX_CODEC_FRAME_IOSURFACE;
+		in_frame.plane_count = 0;
+		out_frame.kind = LUNALUX_CODEC_FRAME_IOSURFACE;
+		out_frame.plane_count = 0;
 		for (int i = 0; i < 3; i++)
 		{
 			in_surface[i] = make_plane_surface(w[i], h[i], pic.bytes_per_sample);
@@ -851,8 +958,10 @@ static int run_roundtrip(const api *a, const options *o)
 	}
 	else
 	{
-		in_frame.surface_kind = LUNALUX_CODEC_SURFACE_NONE;
-		out_frame.surface_kind = LUNALUX_CODEC_SURFACE_NONE;
+		in_frame.kind = LUNALUX_CODEC_FRAME_HOST_PLANES;
+		in_frame.plane_count = 3;
+		out_frame.kind = LUNALUX_CODEC_FRAME_HOST_PLANES;
+		out_frame.plane_count = 3;
 		for (int i = 0; i < 3; i++)
 		{
 			in_frame.planes[i] = pic.plane[i];
@@ -932,8 +1041,8 @@ cleanup:
 		if (in_surface[i]) CFRelease(in_surface[i]);
 		if (out_surface[i]) CFRelease(out_surface[i]);
 	}
-	a->decoder_destroy(dec);
-	a->encoder_destroy(enc);
+	a->v.decoder_destroy(dec);
+	a->v.encoder_destroy(enc);
 	picture_free(&pic);
 	return g_failures ? 1 : 0;
 }
@@ -955,17 +1064,17 @@ static int run_loss(const api *a, const options *o)
 	lunalux_codec_config config = {
 		.width = o->width, .height = o->height,
 		.chroma = o->is444 ? LUNALUX_CODEC_CHROMA_444 : LUNALUX_CODEC_CHROMA_420,
-		.bit_depth = o->depth,
-		.bits_per_pixel_x1000 = o->bpp_x1000,
+		.depth = depth_bit(o->depth),
+		.bpp_x1000 = o->bpp_x1000,
 		.frame_rate_num = 60, .frame_rate_den = 1,
 	};
 
-	lunalux_codec_encoder enc = a->encoder_create(&config);
-	lunalux_codec_decoder dec = a->decoder_create(&config);
+	lunalux_codec_encoder enc = a->v.encoder_create(&config);
+	lunalux_codec_decoder dec = a->v.decoder_create(&config);
 	if (!enc || !dec)
 	{
-		fail("create: %s", a->create_error());
-		a->encoder_destroy(enc); a->decoder_destroy(dec); picture_free(&pic);
+		fail("create: %s", a->v.create_error());
+		a->v.encoder_destroy(enc); a->v.decoder_destroy(dec); picture_free(&pic);
 		return 1;
 	}
 
@@ -973,12 +1082,14 @@ static int run_loss(const api *a, const options *o)
 	if (!plane_set_like(&out, &pic))
 	{
 		fail("out of memory");
-		a->encoder_destroy(enc); a->decoder_destroy(dec); picture_free(&pic);
+		a->v.encoder_destroy(enc); a->v.decoder_destroy(dec); picture_free(&pic);
 		return 1;
 	}
 
-	lunalux_codec_frame in_frame = { .surface_kind = LUNALUX_CODEC_SURFACE_NONE };
-	lunalux_codec_frame out_frame = { .surface_kind = LUNALUX_CODEC_SURFACE_NONE };
+	lunalux_codec_frame in_frame =
+		frame_of(&config, LUNALUX_CODEC_FRAME_HOST_PLANES, config.chroma);
+	lunalux_codec_frame out_frame =
+		frame_of(&config, LUNALUX_CODEC_FRAME_HOST_PLANES, config.chroma);
 	for (int i = 0; i < 3; i++)
 	{
 		in_frame.planes[i] = pic.plane[i];
@@ -1043,8 +1154,8 @@ static int run_loss(const api *a, const options *o)
 	}
 
 	plane_set_free(&out);
-	a->decoder_destroy(dec);
-	a->encoder_destroy(enc);
+	a->v.decoder_destroy(dec);
+	a->v.encoder_destroy(enc);
 	picture_free(&pic);
 	return g_failures ? 1 : 0;
 }
@@ -1066,6 +1177,237 @@ static int run_loss(const api *a, const options *o)
  * repeats exactly, so the variation is in bytes the decoder does not read --
  * block-alignment padding that is never initialised. Anyone building golden
  * vectors against this codec has to know that; it is in the SESSION-NOTES. */
+/* ------------------------------------------------------- the 4:2:2 path */
+
+/* **Ruling 1's crossing, end to end.**
+ *
+ * The engine's wire is 4:2:2 and this codec's bitstream is not: it has one
+ * chroma bit, 4:4:4 or 4:2:0. The ruling settles that `frame.chroma` means
+ * what the bytes are, that this plugin advertises 4:2:2 in the set of
+ * chroma a *frame* may be in, and that it converts internally. C-03 wrote
+ * and unit-tested the conversion (`src/chroma422.c`) and could not reach it
+ * -- the DRAFT ABI had no way to name a 4:2:2 frame. This is the path that
+ * was waiting for the enumerator.
+ *
+ * What is checked is the property that makes the whole arrangement honest:
+ * ST 2110-20's 4:2:2 is left-sited, so upsampling by copying the even
+ * columns and interpolating the odd ones, then taking the even columns
+ * back, returns **every original sample unchanged**. C-01 measured infinite
+ * PSNR and zero error on the conversion alone. So a 4:2:2 round trip
+ * through a 4:4:4 codec must be no worse than a 4:4:4 round trip through
+ * the same codec: the conversion contributes nothing, and any error is the
+ * codec's own.
+ */
+static int run_chroma422(const api *a, const options *o)
+{
+	printf("chroma 4:2:2 through a 4:4:4 codec\n");
+
+	picture pic;
+	if (!picture_make_chroma(&pic, o->width, o->height, LUNALUX_CODEC_CHROMA_422, o->depth))
+	{ fail("out of memory"); return 1; }
+
+	/* Configured 4:4:4 -- what the bitstream carries -- and fed 4:2:2.
+	 * That pairing is the ruling in one struct. */
+	lunalux_codec_config config = {
+		.width = (uint32_t)o->width, .height = (uint32_t)o->height,
+		.chroma = LUNALUX_CODEC_CHROMA_444,
+		.depth = depth_bit(o->depth),
+		.bpp_x1000 = o->bpp_x1000,
+		.frame_rate_num = 60, .frame_rate_den = 1,
+		.packet_boundary = 1200,
+	};
+
+	lunalux_codec_encoder enc = a->v.encoder_create(&config);
+	lunalux_codec_decoder dec = a->v.decoder_create(&config);
+	if (!enc || !dec)
+	{
+		fail("create: %s", a->v.create_error());
+		a->v.encoder_destroy(enc); a->v.decoder_destroy(dec); picture_free(&pic);
+		return 1;
+	}
+
+	plane_set out;
+	if (!plane_set_like(&out, &pic))
+	{
+		fail("out of memory");
+		a->v.encoder_destroy(enc); a->v.decoder_destroy(dec); picture_free(&pic);
+		return 1;
+	}
+
+	lunalux_codec_frame in_frame =
+		frame_of(&config, LUNALUX_CODEC_FRAME_HOST_PLANES, LUNALUX_CODEC_CHROMA_422);
+	lunalux_codec_frame out_frame =
+		frame_of(&config, LUNALUX_CODEC_FRAME_HOST_PLANES, LUNALUX_CODEC_CHROMA_422);
+	for (int i = 0; i < 3; i++)
+	{
+		in_frame.planes[i] = pic.plane[i];
+		in_frame.strides[i] = pic.stride[i];
+		out_frame.planes[i] = out.plane[i];
+		out_frame.strides[i] = out.stride[i];
+	}
+
+	int rc = 0;
+	int32_t count = a->v.encode_begin(enc, &in_frame);
+	if (count < 0)
+	{
+		fail("encode_begin on a 4:2:2 frame returned %d: %s",
+		     count, a->v.encoder_last_error(enc));
+		rc = 1; goto done;
+	}
+	printf("  ok    a 4:2:2 frame encodes: %d packets\n", count);
+
+	packets pk = { 0 };
+	if (!packets_take(a, enc, count, 1200, &pk)) { rc = 1; goto done; }
+
+	for (int i = 0; i < pk.count; i++)
+	{
+		int32_t r = a->v.decode_packet(dec, pk.data + pk.offset[i], pk.size[i]);
+		if (r != LUNALUX_CODEC_OK)
+		{
+			fail("decode_packet(%d): %s", i, a->v.decoder_last_error(dec));
+			packets_free(&pk); rc = 1; goto done;
+		}
+	}
+	packets_free(&pk);
+
+	int32_t r = a->v.decode_finish(dec, &out_frame);
+	if (r != LUNALUX_CODEC_OK)
+	{
+		fail("decode_finish into a 4:2:2 frame returned %d: %s",
+		     r, a->v.decoder_last_error(dec));
+		rc = 1; goto done;
+	}
+	printf("  ok    it decodes back into a 4:2:2 frame\n");
+
+	quality q;
+	measure(&pic, &out, &q);
+	printf("  worst error     %u codes of %d\n", q.worst_error, pic.max_code);
+	printf("  psnr            Y %.2f  Cb %.2f  Cr %.2f dB\n",
+	       q.psnr[0], q.psnr[1], q.psnr[2]);
+
+	check(!q.all_zero, "the decoded picture is not the all-zero fill");
+
+	/* C-01's floor, the same one the 4:4:4 roundtrip is held to: the
+	 * conversion is exact, so a 4:2:2 round trip may not be worse. */
+	const uint32_t floor = (uint32_t)(o->depth > 8 ? 4 : 2);
+	if (q.worst_error > floor)
+		fail("worst error %u exceeds the %u-code floor -- the conversion is supposed to "
+		     "contribute nothing, so this is the codec's error or a conversion bug",
+		     q.worst_error, floor);
+	else
+		printf("  ok    within C-01's quality floor (%u codes)\n", floor);
+
+done:
+	plane_set_free(&out);
+	a->v.encoder_destroy(enc);
+	a->v.decoder_destroy(dec);
+	picture_free(&pic);
+	return rc;
+}
+
+/* ----------------------------------------------------- wire determinism */
+
+/* Encode the same frame twice and compare the packet bytes.
+ *
+ * **This is the assertion C-03 could not make.** It measured packet count
+ * and byte total repeating exactly, and the decoded picture repeating
+ * exactly, while a hash of the concatenated packet payloads differed every
+ * single run -- so the variation was in bytes the decoder never reads.
+ * Those bytes were the unused tail of each coded block's final sign word,
+ * and they came from `shared_sign_bank`, a threadgroup array in
+ * `block_packing.comp` that was never initialised and is updated with
+ * atomics that preserve bits outside their write mask. Leftover GPU
+ * memory, on the wire, in a datagram.
+ *
+ * `vendor/patches/zero-sign-bank-padding.patch` zeroes it at the top of the
+ * kernel. Two things follow, and this subcommand is where both are checked:
+ * the bitstream is byte-for-byte reproducible, and no byte leaving this
+ * plugin is memory the frame did not write.
+ *
+ * Two encoders rather than one encoding twice, and both orders exercised:
+ * one instance repeating itself could repeat a stale buffer and look
+ * deterministic, which is the failure this test would otherwise miss.
+ */
+static int run_determinism(const api *a, const options *o)
+{
+	printf("determinism\n");
+
+	picture pic;
+	if (!picture_make(&pic, o->width, o->height, o->is444, o->depth))
+	{ fail("out of memory"); return 1; }
+
+	lunalux_codec_config config = {
+		.width = (uint32_t)o->width, .height = (uint32_t)o->height,
+		.chroma = o->is444 ? LUNALUX_CODEC_CHROMA_444 : LUNALUX_CODEC_CHROMA_420,
+		.depth = depth_bit(o->depth),
+		.bpp_x1000 = o->bpp_x1000,
+		.frame_rate_num = 60, .frame_rate_den = 1,
+		.packet_boundary = 1200,
+	};
+
+	lunalux_codec_frame frame =
+		frame_of(&config, LUNALUX_CODEC_FRAME_HOST_PLANES, config.chroma);
+	for (int i = 0; i < 3; i++)
+	{
+		frame.planes[i] = pic.plane[i];
+		frame.strides[i] = pic.stride[i];
+	}
+
+	uint64_t hash[3] = { 0, 0, 0 };
+	size_t total[3] = { 0, 0, 0 };
+	int count[3] = { 0, 0, 0 };
+	bool all_zero_tail_seen = false;
+	int rc = 0;
+
+	for (int run = 0; run < 3; run++)
+	{
+		/* A fresh instance each time: same input, same configuration, no
+		 * shared state at all between the three. */
+		lunalux_codec_encoder enc = a->v.encoder_create(&config);
+		if (!enc) { fail("encoder_create: %s", a->v.create_error()); rc = 1; goto done; }
+
+		int32_t n = a->v.encode_begin(enc, &frame);
+		if (n < 0)
+		{
+			fail("encode_begin returned %d: %s", n, a->v.encoder_last_error(enc));
+			a->v.encoder_destroy(enc); rc = 1; goto done;
+		}
+
+		packets pk = { 0 };
+		if (!packets_take(a, enc, n, 1200, &pk))
+		{ a->v.encoder_destroy(enc); rc = 1; goto done; }
+
+		uint64_t h = 0xcbf29ce484222325ull;
+		for (int i = 0; i < pk.count; i++)
+			h = fnv1a(h, pk.data + pk.offset[i], pk.size[i]);
+		hash[run] = h;
+		total[run] = pk.total;
+		count[run] = pk.count;
+		if (pk.total > 0)
+			all_zero_tail_seen = true;
+
+		packets_free(&pk);
+		a->v.encoder_destroy(enc);
+	}
+
+	printf("  run 1   %d packets  %zu bytes  wire %016llx\n",
+	       count[0], total[0], (unsigned long long)hash[0]);
+	printf("  run 2   %d packets  %zu bytes  wire %016llx\n",
+	       count[1], total[1], (unsigned long long)hash[1]);
+	printf("  run 3   %d packets  %zu bytes  wire %016llx\n",
+	       count[2], total[2], (unsigned long long)hash[2]);
+
+	check(all_zero_tail_seen, "the encode produced bytes at all");
+	check(count[0] == count[1] && count[1] == count[2], "the packet count repeats");
+	check(total[0] == total[1] && total[1] == total[2], "the byte total repeats");
+	check(hash[0] == hash[1] && hash[1] == hash[2],
+	      "THE WIRE BYTES REPEAT -- no uninitialised memory reaches a packet");
+
+done:
+	picture_free(&pic);
+	return rc;
+}
+
 static int run_golden(const api *a, const options *o)
 {
 	printf("golden\n");
@@ -1077,32 +1419,33 @@ static int run_golden(const api *a, const options *o)
 	lunalux_codec_config config = {
 		.width = 640, .height = 360,
 		.chroma = LUNALUX_CODEC_CHROMA_444,
-		.bit_depth = 10,
-		.bits_per_pixel_x1000 = 4000,
+		.depth = LUNALUX_CODEC_DEPTH_10,
+		.bpp_x1000 = 4000,
 		.frame_rate_num = 60, .frame_rate_den = 1,
 	};
 
-	lunalux_codec_encoder enc = a->encoder_create(&config);
-	if (!enc) { fail("encoder_create: %s", a->create_error()); picture_free(&pic); return 1; }
+	lunalux_codec_encoder enc = a->v.encoder_create(&config);
+	if (!enc) { fail("encoder_create: %s", a->v.create_error()); picture_free(&pic); return 1; }
 
-	lunalux_codec_frame frame = { .surface_kind = LUNALUX_CODEC_SURFACE_NONE };
+	lunalux_codec_frame frame =
+		frame_of(&config, LUNALUX_CODEC_FRAME_HOST_PLANES, config.chroma);
 	for (int i = 0; i < 3; i++)
 	{
 		frame.planes[i] = pic.plane[i];
 		frame.strides[i] = pic.stride[i];
 	}
 
-	const int32_t count = a->encode_begin(enc, &frame);
+	const int32_t count = a->v.encode_begin(enc, &frame);
 	if (count < 0)
 	{
-		fail("encode_begin returned %d: %s", count, a->encoder_last_error(enc));
-		a->encoder_destroy(enc); picture_free(&pic);
+		fail("encode_begin returned %d: %s", count, a->v.encoder_last_error(enc));
+		a->v.encoder_destroy(enc); picture_free(&pic);
 		return 1;
 	}
 
 	packets pk = { 0 };
 	if (!packets_take(a, enc, count, 1200, &pk))
-	{ a->encoder_destroy(enc); picture_free(&pic); return 1; }
+	{ a->v.encoder_destroy(enc); picture_free(&pic); return 1; }
 
 	uint64_t wire_hash = 0xcbf29ce484222325ull;
 	for (int i = 0; i < pk.count; i++)
@@ -1111,19 +1454,20 @@ static int run_golden(const api *a, const options *o)
 	/* Decode the same packets and hash the picture. The decoded planes are
 	 * the answer that is checked; `wire_hash` is printed but never compared,
 	 * because it is not stable -- see the comment above this function. */
-	lunalux_codec_decoder dec = a->decoder_create(&config);
+	lunalux_codec_decoder dec = a->v.decoder_create(&config);
 	plane_set out;
 	uint64_t hash = 0;
 	if (!dec || !plane_set_like(&out, &pic))
 	{
-		fail("could not build the decode side: %s", a->create_error());
+		fail("could not build the decode side: %s", a->v.create_error());
 		packets_free(&pk);
-		a->encoder_destroy(enc);
+		a->v.encoder_destroy(enc);
 		picture_free(&pic);
 		return 1;
 	}
 
-	lunalux_codec_frame out_frame = { .surface_kind = LUNALUX_CODEC_SURFACE_NONE };
+	lunalux_codec_frame out_frame =
+		frame_of(&config, LUNALUX_CODEC_FRAME_HOST_PLANES, config.chroma);
 	for (int i = 0; i < 3; i++)
 	{
 		out_frame.planes[i] = out.plane[i];
@@ -1132,12 +1476,12 @@ static int run_golden(const api *a, const options *o)
 
 	for (int i = 0; i < pk.count; i++)
 	{
-		lunalux_codec_result r = a->decode_packet(dec, pk.data + pk.offset[i], pk.size[i]);
+		int32_t r = a->v.decode_packet(dec, pk.data + pk.offset[i], pk.size[i]);
 		if (r != LUNALUX_CODEC_OK)
-			fail("decode_packet(%d): %s", i, a->decoder_last_error(dec));
+			fail("decode_packet(%d): %s", i, a->v.decoder_last_error(dec));
 	}
-	if (a->decode_finish(dec, &out_frame) != LUNALUX_CODEC_OK)
-		fail("decode_finish: %s", a->decoder_last_error(dec));
+	if (a->v.decode_finish(dec, &out_frame) != LUNALUX_CODEC_OK)
+		fail("decode_finish: %s", a->v.decoder_last_error(dec));
 
 	hash = 0xcbf29ce484222325ull;
 	for (int i = 0; i < 3; i++)
@@ -1147,7 +1491,7 @@ static int run_golden(const api *a, const options *o)
 	measure(&pic, &out, &q);
 
 	plane_set_free(&out);
-	a->decoder_destroy(dec);
+	a->v.decoder_destroy(dec);
 
 	printf("  packets %d  bytes %zu  picture %016llx  worst error %u  (wire %016llx, not compared)\n",
 	       pk.count, pk.total, (unsigned long long)hash, q.worst_error,
@@ -1206,7 +1550,7 @@ static int run_golden(const api *a, const options *o)
 	}
 
 	packets_free(&pk);
-	a->encoder_destroy(enc);
+	a->v.encoder_destroy(enc);
 	picture_free(&pic);
 	return g_failures ? 1 : 0;
 }
@@ -1290,11 +1634,11 @@ int main(int argc, char **argv)
 	if (!strcmp(command, "describe"))
 	{
 		printf("describe\n");
-		rc = validate_describe(a.describe()) ? 0 : 1;
+		rc = validate_describe(&a.v) ? 0 : 1;
 	}
 	else if (!strcmp(command, "landmines"))
 	{
-		if (!validate_describe(a.describe())) return 1;
+		if (!validate_describe(&a.v)) return 1;
 		rc = cmd_landmines(&a);
 	}
 	else if (!strcmp(command, "roundtrip")) rc = run_roundtrip(&a, &o);
@@ -1307,6 +1651,8 @@ int main(int argc, char **argv)
 		rc = run_loss(&a, &lo);
 	}
 	else if (!strcmp(command, "golden")) rc = run_golden(&a, &o);
+	else if (!strcmp(command, "determinism")) rc = run_determinism(&a, &o);
+	else if (!strcmp(command, "chroma422")) rc = run_chroma422(&a, &o);
 	else { usage(); return 2; }
 
 	if (g_failures)

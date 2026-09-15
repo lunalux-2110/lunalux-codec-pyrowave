@@ -31,7 +31,8 @@ ceiling in `scripts/acceptance.sh` are meaningless against a different one.
 
 ## The patches
 
-Both live in `patches/` and both apply cleanly to the pinned revision.
+All three live in `patches/` and all three apply cleanly to the pinned
+revision.
 
 **`10bit-metal-input.patch`** — 46 added lines, no shader changes. The Metal
 port hardwired `R8Unorm` on its inputs while the bitstream itself is
@@ -42,6 +43,36 @@ process is defined in floating-point."). The patch makes the input textures
 from the surface's element size. ADR 0026 section 4 carries 10-bit end to
 end, so this is load-bearing, not a nicety. Written and measured by C-01;
 offered upstream is a separate question from carrying it.
+
+**`zero-sign-bank-padding.patch`** — 21 added lines in the block-packing
+shader (both `shaders/block_packing.metal` and the committed transpiler
+output `shaders/pyrowave_msl.h`, which is what the build actually compiles),
+plus a corrected comment in `pyrowave_encoder.mm`.
+
+`shared_sign_bank` is a threadgroup array that was never initialised, and
+`append_sign_plane`/`flush_sign_plane` update it with atomic and/or that by
+construction **preserve bits outside their write mask**. The surviving bits
+were leftover threadgroup memory from a previous dispatch, and they were
+written into the bitstream as the unused tail of each coded block's final
+sign word — bytes that go out on the wire and that no decoder reads.
+Upstream knew and documented it (the comment this patch corrects says in
+terms that the bitstream is not byte-for-byte reproducible); the Vulkan
+encoder behaves the same way.
+
+C-03 measured the consequence: identical input, identical decoded picture,
+identical packet count and byte total, and a **different wire hash every
+run**. ADR 0026's 2026-09-14 consequences record both halves of why that
+matters — byte-exact goldens are impossible against such a codec, and
+uninitialised process memory in a datagram is an information leak even on a
+private network. The patch zeroes the array at the top of the kernel behind
+a threadgroup barrier. 64 threads, 4 banks of 32 uints, two entries each.
+
+With it applied the bitstream **is** byte-for-byte reproducible:
+`lunalux-codec-probe determinism` encodes one frame through three separate
+encoder instances and asserts the wire hashes match. Without it, that test
+fails with three different hashes — which is how C-04 confirmed this was the
+actual source rather than a plausible one. Nothing about decoding changes: a
+decoder reads only as many sign bits as there are significant coefficients.
 
 **`quiet-bitstream-log.patch`** — 4 changed lines. `pyrowave_bitstream.cpp`
 writes every parse failure to `stderr` with `fprintf`. Every one of those is

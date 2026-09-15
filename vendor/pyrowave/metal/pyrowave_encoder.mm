@@ -869,13 +869,14 @@ pyrowave_result encode_frame(pyrowave_encoder encoder, id<MTLTexture> const plan
 	// A block's payload rarely ends on a word boundary and the packer never writes the
 	// leftover bytes of its final word, which still go out on the wire.
 	//
-	// This does NOT make the bitstream byte for byte reproducible, so never diff two
-	// bitstreams to check a change -- diff the decoded output, which is deterministic.
-	// The unused bits of a block's last sign byte come from shared_sign_bank in
-	// block_packing.comp, which is never initialized and is updated with atomicAnd/Or
-	// that preserve bits outside the write mask, so they are leftover threadgroup
-	// memory. Decoders read only as many sign bits as there are significant
-	// coefficients; the Vulkan encoder behaves the same way.
+	// LunaLux (zero-sign-bank-padding.patch): upstream's note here said this does NOT
+	// make the bitstream byte for byte reproducible, because the unused bits of a
+	// block's last sign byte came from shared_sign_bank in block_packing.comp -- never
+	// initialized, updated with atomicAnd/Or that preserve bits outside the write mask,
+	// so leftover threadgroup memory. That is now zeroed at the top of the kernel, so
+	// those bytes are zero rather than whatever was there. The bitstream IS byte for
+	// byte reproducible with this patch applied. Decoders still read only as many sign
+	// bits as there are significant coefficients; nothing about decoding changes.
 	[blit fillBuffer:encoder->bitstream range:NSMakeRange(0, target_size + meta_size) value:0];
 	[blit endEncoding];
 
