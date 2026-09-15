@@ -1,0 +1,90 @@
+diff --git a/metal/pyrowave_encoder.mm b/metal/pyrowave_encoder.mm
+index 3cf55df..3ade8f9 100644
+--- a/metal/pyrowave_encoder.mm
++++ b/metal/pyrowave_encoder.mm
+@@ -869,13 +869,14 @@ pyrowave_result encode_frame(pyrowave_encoder encoder, id<MTLTexture> const plan
+ 	// A block's payload rarely ends on a word boundary and the packer never writes the
+ 	// leftover bytes of its final word, which still go out on the wire.
+ 	//
+-	// This does NOT make the bitstream byte for byte reproducible, so never diff two
+-	// bitstreams to check a change -- diff the decoded output, which is deterministic.
+-	// The unused bits of a block's last sign byte come from shared_sign_bank in
+-	// block_packing.comp, which is never initialized and is updated with atomicAnd/Or
+-	// that preserve bits outside the write mask, so they are leftover threadgroup
+-	// memory. Decoders read only as many sign bits as there are significant
+-	// coefficients; the Vulkan encoder behaves the same way.
++	// LunaLux (zero-sign-bank-padding.patch): upstream's note here said this does NOT
++	// make the bitstream byte for byte reproducible, because the unused bits of a
++	// block's last sign byte came from shared_sign_bank in block_packing.comp -- never
++	// initialized, updated with atomicAnd/Or that preserve bits outside the write mask,
++	// so leftover threadgroup memory. That is now zeroed at the top of the kernel, so
++	// those bytes are zero rather than whatever was there. The bitstream IS byte for
++	// byte reproducible with this patch applied. Decoders still read only as many sign
++	// bits as there are significant coefficients; nothing about decoding changes.
+ 	[blit fillBuffer:encoder->bitstream range:NSMakeRange(0, target_size + meta_size) value:0];
+ 	[blit endEncoding];
+ 
+diff --git a/metal/shaders/block_packing.metal b/metal/shaders/block_packing.metal
+index a3598fc..90cc40c 100644
+--- a/metal/shaders/block_packing.metal
++++ b/metal/shaders/block_packing.metal
+@@ -413,6 +413,27 @@ kernel void pyrowave_block_packing(device Payloads& payload_data [[buffer(0)]],
+     uint pending_sign_write = 0u;
+     uint pending_sign_mask = 0u;
+     uint index = gl_SubgroupInvocationID + (gl_SubgroupSize * gl_SubgroupID);
++    // LunaLux: zero the sign bank before anything accumulates into it.
++    //
++    // append_sign_plane/flush_sign_plane update this array with
++    // atomic_fetch_and/atomic_fetch_or, which by construction PRESERVE bits
++    // outside their write mask. Uninitialised, those surviving bits are
++    // leftover threadgroup memory from a previous dispatch, and they are
++    // written to the bitstream as the unused tail of a block's final sign
++    // word -- bytes that go out on the wire and that no decoder reads.
++    //
++    // Two consequences, both of which C-03 measured and ADR 0026's
++    // 2026-09-14 consequences record: identical input produced identical
++    // pictures but DIFFERENT wire bytes, so nothing could hash or compare a
++    // payload; and the bytes themselves were memory this frame never wrote,
++    // which has no business leaving the process in a datagram.
++    //
++    // 64 threads (BlockPackingThreadgroupSize), 4 banks of 32 uints = 128
++    // entries, so two each. The barrier is what makes it safe for a thread
++    // to write a bank another thread will accumulate into.
++    for (uint zero_i = index; zero_i < 128u; zero_i += 64u)
++        shared_sign_bank[zero_i >> 5u][zero_i & 31u] = 0u;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
+     uint linear_block_32x32_index = index >> uint(4);
+     int2 block32x32_index = int2(2) * int2(gl_WorkGroupID.xy);
+     block32x32_index.x += int(extract_bits(index, uint(4), uint(1)));
+diff --git a/metal/shaders/pyrowave_msl.h b/metal/shaders/pyrowave_msl.h
+index 8d48c33..08aab32 100644
+--- a/metal/shaders/pyrowave_msl.h
++++ b/metal/shaders/pyrowave_msl.h
+@@ -4151,6 +4151,27 @@ kernel void pyrowave_block_packing(device Payloads& payload_data [[buffer(0)]],
+     uint pending_sign_write = 0u;
+     uint pending_sign_mask = 0u;
+     uint index = gl_SubgroupInvocationID + (gl_SubgroupSize * gl_SubgroupID);
++    // LunaLux: zero the sign bank before anything accumulates into it.
++    //
++    // append_sign_plane/flush_sign_plane update this array with
++    // atomic_fetch_and/atomic_fetch_or, which by construction PRESERVE bits
++    // outside their write mask. Uninitialised, those surviving bits are
++    // leftover threadgroup memory from a previous dispatch, and they are
++    // written to the bitstream as the unused tail of a block's final sign
++    // word -- bytes that go out on the wire and that no decoder reads.
++    //
++    // Two consequences, both of which C-03 measured and ADR 0026's
++    // 2026-09-14 consequences record: identical input produced identical
++    // pictures but DIFFERENT wire bytes, so nothing could hash or compare a
++    // payload; and the bytes themselves were memory this frame never wrote,
++    // which has no business leaving the process in a datagram.
++    //
++    // 64 threads (BlockPackingThreadgroupSize), 4 banks of 32 uints = 128
++    // entries, so two each. The barrier is what makes it safe for a thread
++    // to write a bank another thread will accumulate into.
++    for (uint zero_i = index; zero_i < 128u; zero_i += 64u)
++        shared_sign_bank[zero_i >> 5u][zero_i & 31u] = 0u;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
+     uint linear_block_32x32_index = index >> uint(4);
+     int2 block32x32_index = int2(2) * int2(gl_WorkGroupID.xy);
+     block32x32_index.x += int(extract_bits(index, uint(4), uint(1)));

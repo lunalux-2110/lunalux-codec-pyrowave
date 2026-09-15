@@ -8,12 +8,19 @@
  * the honest carriage for a 4:2:2 wire format (ADR 0026 section 4), and it is
  * why 4:2:0 is not: 4:2:0 throws vertical chroma away for good.
  *
- * NOT REACHABLE ACROSS THE ABI TODAY. The DRAFT's chroma enum has no 4:2:2
- * value, so the host cannot hand this plugin a 4:2:2 frame to convert. The
- * code and its tests are here because C-03's brief puts the conversion inside
- * the plugin and because the moment the contract names 4:2:2 this is what it
- * will call; adding the enumerator is the architect's to do, not a session's
- * to invent. See the ABI-GAP note on lunalux_codec_chroma.
+ * LIVE SINCE C-04. C-03 wrote and tested this and could not reach it: the
+ * DRAFT's chroma enum had no 4:2:2 value, so a host had no way to *name* a
+ * 4:2:2 frame and therefore no way to ask for the conversion. Ruling 1 added
+ * `LUNALUX_CODEC_CHROMA_422` and settled that `frame.chroma` means what the
+ * bytes are, which is the enumerator this was waiting for. `src/encoder.m`
+ * calls the upsample when a 4:2:2 frame feeds a 4:4:4 codec, and
+ * `src/decoder.m` calls the downsample on the way back out.
+ *
+ * The planes are planar: Y at full width, Cb and Cr at half width and full
+ * height, one sample per component per position (8-bit) or one full-range
+ * 16-bit unit (10-bit, ruling 3). A bit-packed wire format is not this, and
+ * is not something a codec plugin unpacks — see the header's note on
+ * ruling 3.
  */
 
 #include <string.h>

@@ -14,8 +14,9 @@ char *llp_create_error_slot(void)
 	return g_create_error;
 }
 
-__attribute__((visibility("default")))
-const char *lunalux_codec_create_error(void)
+/* Ruling 6's third diagnostic call, reached through the vtable rather than
+ * exported (ruling 2). */
+const char *llp_create_error(void)
 {
 	return g_create_error;
 }
@@ -28,7 +29,7 @@ void llp_set_error(char *slot, const char *fmt, ...)
 	va_end(args);
 }
 
-lunalux_codec_result llp_from_pyrowave(char *slot, const char *what, pyrowave_result r)
+int32_t llp_from_pyrowave(char *slot, const char *what, pyrowave_result r)
 {
 	if (r == PYROWAVE_SUCCESS)
 		return LUNALUX_CODEC_OK;

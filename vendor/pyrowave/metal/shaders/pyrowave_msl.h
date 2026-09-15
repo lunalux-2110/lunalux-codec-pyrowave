@@ -4151,6 +4151,27 @@ kernel void pyrowave_block_packing(device Payloads& payload_data [[buffer(0)]], 
     uint pending_sign_write = 0u;
     uint pending_sign_mask = 0u;
     uint index = gl_SubgroupInvocationID + (gl_SubgroupSize * gl_SubgroupID);
+    // LunaLux: zero the sign bank before anything accumulates into it.
+    //
+    // append_sign_plane/flush_sign_plane update this array with
+    // atomic_fetch_and/atomic_fetch_or, which by construction PRESERVE bits
+    // outside their write mask. Uninitialised, those surviving bits are
+    // leftover threadgroup memory from a previous dispatch, and they are
+    // written to the bitstream as the unused tail of a block's final sign
+    // word -- bytes that go out on the wire and that no decoder reads.
+    //
+    // Two consequences, both of which C-03 measured and ADR 0026's
+    // 2026-09-14 consequences record: identical input produced identical
+    // pictures but DIFFERENT wire bytes, so nothing could hash or compare a
+    // payload; and the bytes themselves were memory this frame never wrote,
+    // which has no business leaving the process in a datagram.
+    //
+    // 64 threads (BlockPackingThreadgroupSize), 4 banks of 32 uints = 128
+    // entries, so two each. The barrier is what makes it safe for a thread
+    // to write a bank another thread will accumulate into.
+    for (uint zero_i = index; zero_i < 128u; zero_i += 64u)
+        shared_sign_bank[zero_i >> 5u][zero_i & 31u] = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     uint linear_block_32x32_index = index >> uint(4);
     int2 block32x32_index = int2(2) * int2(gl_WorkGroupID.xy);
     block32x32_index.x += int(extract_bits(index, uint(4), uint(1)));

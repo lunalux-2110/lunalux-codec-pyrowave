@@ -112,7 +112,11 @@ target_link_libraries(lunalux-codec-probe PRIVATE
 enable_testing()
 
 # The chroma conversion is unit tested directly: it is the one piece with no
-# GPU in it and no way to reach it across the ABI yet.
+# GPU in it. It is reachable across the ABI since ruling 1 gave it a 4:2:2
+# enumerator, and the `chroma422-path` test below drives it that way; these
+# unit tests stay because they cover the cases a measurement run does not
+# produce (the extremes, the last column with no right neighbour, odd
+# heights, both depths, a one-sample-wide plane).
 add_executable(test-chroma422 tests/test_chroma422.c src/chroma422.c)
 target_include_directories(test-chroma422 PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${PYROWAVE_DIR})
@@ -137,8 +141,22 @@ add_test(NAME loss COMMAND lunalux-codec-probe --plugin ${PLUGIN_PATH} loss)
 add_test(NAME golden COMMAND lunalux-codec-probe --plugin ${PLUGIN_PATH} golden
 	        --golden ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden.txt)
 
+# Ruling 1's crossing, across the real ABI: a 4:2:2 frame into a 4:4:4 codec
+# and back out, at C-01's quality floor. The conversion is exactly
+# invertible, so this may not be worse than the 4:4:4 round trip above.
+add_test(NAME chroma422-path
+	COMMAND lunalux-codec-probe --plugin ${PLUGIN_PATH} chroma422
+	        --width 1920 --height 1080 --depth 10)
+
+# ADR 0026's consequence, asserted: every byte `encode_take` returns is
+# bitstream or zero, so the same frame encodes to the same wire bytes. This
+# test fails without vendor/patches/zero-sign-bank-padding.patch.
+add_test(NAME determinism
+	COMMAND lunalux-codec-probe --plugin ${PLUGIN_PATH} determinism
+	        --width 1280 --height 720 --depth 10)
+
 foreach(t describe landmines roundtrip-1080p-10bit-444 roundtrip-host-planes
-          roundtrip-8bit-420 loss golden)
+          roundtrip-8bit-420 loss golden chroma422-path determinism)
 	# Every one of these drives a real GPU and none of them may become a
 	# hardware-run-length problem: the project's cap is 45 s (agent-workflow.md).
 	set_tests_properties(${t} PROPERTIES TIMEOUT 45)
