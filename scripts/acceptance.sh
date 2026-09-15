@@ -57,6 +57,35 @@ run() {
     "$PROBE" --plugin "$INSTALLED" "$@"
 }
 
+# A whole run, discarded, before anything a ceiling judges.
+#
+# **C-04's cold-run finding.** The first run after any pause is
+# consistently ~2x slower than the settled figure -- 1080p 10-bit measured
+# at encode 3.85 / decode 2.06 ms cold against 1.77 / 0.98 warm, and it
+# takes until roughly the third run to settle. That is the GPU clocking up,
+# not thermals, and the probe's own 10% warm-up frame discard does not
+# reach it: the ramp outlasts a 40-frame run.
+#
+# So the 2.8 ms ceiling below would fail on an idle machine for a reason
+# that has nothing to do with the codec, which is a false failure waiting
+# to happen. This primes the GPU and throws the numbers away. Its output is
+# suppressed because it is not evidence of anything -- a reader comparing
+# two runs in the log would be comparing a cold one with a warm one -- but
+# its exit status is still checked, because a priming run that *crashes* is
+# real news.
+prime() {
+    echo
+    echo "=== priming run (discarded: C-04's cold-run finding) ==="
+    if "$PROBE" --plugin "$INSTALLED" "$@" >/dev/null 2>&1; then
+        echo "  GPU primed; the timings below are settled figures"
+    else
+        echo "error: the priming run failed, which is a real failure." >&2
+        echo "       Re-run it visibly to see why:" >&2
+        echo "       $PROBE --plugin $INSTALLED $*" >&2
+        exit 1
+    fi
+}
+
 run "describe" describe
 run "ABI discipline" landmines
 
@@ -66,6 +95,10 @@ run "ABI discipline" landmines
 # brief's ~20%, which is 2.8 ms. It is a ceiling on a fanless machine: a
 # fanned one does better, and a thermally loaded one is a real failure, not a
 # benchmark quirk (P-06 applies to GPU work too).
+# The same run the ceiling judges, thrown away. See `prime`.
+prime roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
+                --frames 40 --path gpu
+
 run "1080p 10-bit 4:4:4, IOSurface path" \
     roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
               --frames 40 --path gpu --max-encode-ms 2.8
