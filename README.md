@@ -80,7 +80,7 @@ re-authoring upstream's build and then keeping the two in step forever. What
 this repo does *not* do is build upstream's own target: that produces a second
 `.dylib`, and a codec plugin should be one file. The port is compiled into a
 static archive and linked in, so `lunalux-codec-pyrowave.dylib` is
-self-contained and exports twelve symbols, all of them the ABI.
+self-contained and exports exactly one symbol, the ABI entry point.
 
 ## Install
 
