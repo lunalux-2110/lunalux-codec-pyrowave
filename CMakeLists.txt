@@ -13,7 +13,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(lunalux-codec-pyrowave
-	VERSION 0.1.0
+	VERSION 0.3.0
 	DESCRIPTION "PyroWave codec plugin for LunaLux 2110"
 	LANGUAGES C CXX OBJC OBJCXX)
 
