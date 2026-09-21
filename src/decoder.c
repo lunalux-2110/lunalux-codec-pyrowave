@@ -1,0 +1,273 @@
+/* The decoder instance: push packets, then produce a frame from whatever
+ * arrived.
+ *
+ * Loss tolerance is the contract, not a mode. The host never promises
+ * delivery or order, so `decode_finish` always produces a frame: PyroWave
+ * treats a missing coded block's wavelet coefficients as zero, which reads as
+ * extra blur in that block rather than a tear, and a frame nothing arrived for
+ * is written as zeros here. Nothing in this file can wait for a packet.
+ *
+ * Everything here is the same on both platforms. The decode itself is not,
+ * and lives behind `llp_backend_decode` (`src/metal/decode.m`,
+ * `src/vulkan/decode.c`) -- see `src/backend.h` for where that line is and
+ * why it is there.
+ */
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "internal.h"
+
+lunalux_codec_decoder llp_decoder_create(const lunalux_codec_config *config)
+{
+	char *why = llp_create_error_slot();
+	why[0] = '\0';
+
+	if (llp_validate_config(config, why, LLP_ERR_SIZE) != LUNALUX_CODEC_OK)
+		return NULL;
+
+	lunalux_codec_decoder dec = calloc(1, sizeof(*dec));
+	if (!dec)
+	{
+		llp_set_error(why, "out of memory allocating the decoder");
+		return NULL;
+	}
+
+	dec->config = *config;
+	llp_geometry_of(config, config->chroma, &dec->geometry);
+
+	dec->device = llp_device_acquire(why, LLP_ERR_SIZE);
+	if (!dec->device)
+	{
+		free(dec);
+		return NULL;
+	}
+
+	pyrowave_decoder_create_info info = {
+		.device = llp_device_pw(dec->device),
+		.width = config->width,
+		.height = config->height,
+		.chroma = llp_pw_chroma(config->chroma),
+	};
+
+	pyrowave_result r = pyrowave_decoder_create(&info, &dec->pw);
+	if (r != PYROWAVE_SUCCESS)
+	{
+		llp_from_pyrowave(why, "pyrowave_decoder_create", r);
+		llp_device_release(dec->device);
+		free(dec);
+		return NULL;
+	}
+
+	if (!llp_handle_register(dec, LLP_KIND_DECODER))
+	{
+		llp_set_error(why, "out of memory registering the decoder handle");
+		pyrowave_decoder_destroy(dec->pw);
+		llp_device_release(dec->device);
+		free(dec);
+		return NULL;
+	}
+
+	return dec;
+}
+
+void llp_decoder_destroy(lunalux_codec_decoder decoder)
+{
+	if (!llp_handle_unregister(decoder, LLP_KIND_DECODER))
+		return;
+
+	llp_backend_decoder_teardown(decoder);
+
+	for (int i = 0; i < 3; i++)
+		free(decoder->convert[i]);
+
+	pyrowave_decoder_destroy(decoder->pw);
+	llp_device_release(decoder->device);
+	free(decoder);
+}
+
+int32_t llp_decode_packet(lunalux_codec_decoder decoder, const uint8_t *buf, size_t len)
+{
+	if (!llp_handle_valid(decoder, LLP_KIND_DECODER))
+		return LUNALUX_CODEC_ERR_BAD_HANDLE;
+
+	decoder->error[0] = '\0';
+
+	if (!buf)
+	{
+		llp_set_error(decoder->error, "buf is null");
+		return LUNALUX_CODEC_ERR_NULL_ARG;
+	}
+
+	if (len == 0)
+	{
+		llp_set_error(decoder->error, "packet length is 0");
+		return LUNALUX_CODEC_ERR_CORRUPT_PACKET;
+	}
+
+	pyrowave_result r = pyrowave_decoder_push_packet(decoder->pw, buf, len);
+	if (r != PYROWAVE_SUCCESS)
+	{
+		/* Not fatal, by contract: this packet is gone and the frame carries
+		 * on without it, exactly as if it had been lost on the wire. */
+		return llp_push_packet_result(decoder->error, r);
+	}
+
+	decoder->packets_pushed++;
+	return LUNALUX_CODEC_OK;
+}
+
+bool llp_dec_ensure_convert(lunalux_codec_decoder dec, int i, size_t bytes)
+{
+	if (dec->convert_bytes[i] >= bytes)
+		return true;
+	void *grown = realloc(dec->convert[i], bytes);
+	if (!grown)
+	{
+		llp_set_error(dec->error, "out of memory for a %zu byte chroma conversion plane", bytes);
+		return false;
+	}
+	dec->convert[i] = grown;
+	dec->convert_bytes[i] = bytes;
+	return true;
+}
+
+/* The documented fill for a frame nothing arrived for: zeros, everywhere.
+ * It is what PyroWave's own missing-coefficient handling converges to, so a
+ * frame that lost every packet and a frame that lost all but the header look
+ * the same rather than looking like two different bugs. */
+void llp_dec_write_zero_frame(lunalux_codec_decoder dec, const lunalux_codec_frame *frame)
+{
+	llp_geometry frame_geometry;
+	llp_geometry_of(&dec->config, frame->chroma, &frame_geometry);
+
+#if LLP_HAVE_SURFACES
+	if (frame->kind == LUNALUX_CODEC_FRAME_IOSURFACE)
+	{
+		llp_backend_zero_surfaces(frame);
+		return;
+	}
+#endif
+
+	for (int i = 0; i < 3; i++)
+	{
+		if (!frame->planes[i])
+			continue;
+		unsigned char *plane = frame->planes[i];
+		const size_t row =
+			(size_t)frame_geometry.width[i] * (size_t)frame_geometry.bytes_per_sample;
+		for (int y = 0; y < frame_geometry.height[i]; y++)
+			memset(plane + (size_t)y * frame->strides[i], 0, row);
+	}
+}
+
+int32_t llp_decode_finish(lunalux_codec_decoder decoder, lunalux_codec_frame *frame_out)
+{
+	if (!llp_handle_valid(decoder, LLP_KIND_DECODER))
+		return LUNALUX_CODEC_ERR_BAD_HANDLE;
+
+	decoder->error[0] = '\0';
+
+	if (!frame_out)
+	{
+		llp_set_error(decoder->error, "frame_out is null");
+		return LUNALUX_CODEC_ERR_NULL_ARG;
+	}
+
+	const bool to_surface = LLP_HAVE_SURFACES &&
+	                        frame_out->kind == LUNALUX_CODEC_FRAME_IOSURFACE;
+
+	if (!to_surface && frame_out->kind != LUNALUX_CODEC_FRAME_HOST_PLANES)
+	{
+		llp_set_error(decoder->error, "frame_out.kind %u is not one this plugin declared",
+		              frame_out->kind);
+		return LUNALUX_CODEC_ERR_UNSUPPORTED;
+	}
+
+	if (frame_out->width != decoder->config.width || frame_out->height != decoder->config.height)
+	{
+		llp_set_error(decoder->error, "frame_out is %ux%u, this decoder produces %ux%u",
+		              frame_out->width, frame_out->height,
+		              decoder->config.width, decoder->config.height);
+		return LUNALUX_CODEC_ERR_UNSUPPORTED;
+	}
+	if (frame_out->depth != decoder->config.depth)
+	{
+		llp_set_error(decoder->error, "frame_out.depth %u is not the %u this decoder produces",
+		              frame_out->depth, decoder->config.depth);
+		return LUNALUX_CODEC_ERR_UNSUPPORTED;
+	}
+
+	/* Ruling 1 in the write direction: the host is asking for bytes in a
+	 * particular structure, and this codec produces what it was configured
+	 * to produce. 4:2:2 out of a 4:4:4 codec is the one crossing, and it is
+	 * the exact inverse of the encode side's. */
+	char why[LLP_ERR_SIZE];
+	if (!llp_chroma_compatible(decoder->config.chroma, frame_out->chroma, why, sizeof(why)))
+	{
+		llp_set_error(decoder->error, "%s", why);
+		return LUNALUX_CODEC_ERR_UNSUPPORTED;
+	}
+
+	if (to_surface && frame_out->chroma != decoder->config.chroma)
+	{
+		llp_set_error(decoder->error, "a %s frame_out in a platform surface cannot take a "
+		                              "%s decode: converting would need a staging copy, which "
+		                              "is the cost the surface path exists to avoid",
+		              llp_chroma_name(frame_out->chroma),
+		              llp_chroma_name(decoder->config.chroma));
+		return LUNALUX_CODEC_ERR_UNSUPPORTED;
+	}
+
+	if (!to_surface)
+	{
+		llp_geometry frame_geometry;
+		llp_geometry_of(&decoder->config, frame_out->chroma, &frame_geometry);
+
+		if (frame_out->plane_count != 3)
+		{
+			llp_set_error(decoder->error, "frame_out declares %u planes; this codec is planar "
+			                              "and writes 3 (Y, Cb, Cr)",
+			              frame_out->plane_count);
+			return LUNALUX_CODEC_ERR_UNSUPPORTED;
+		}
+
+		for (int i = 0; i < 3; i++)
+		{
+			if (!frame_out->planes[i])
+			{
+				llp_set_error(decoder->error, "frame_out.planes[%d] is null", i);
+				return LUNALUX_CODEC_ERR_NULL_ARG;
+			}
+			const size_t minimum = (size_t)frame_geometry.width[i] *
+			                       (size_t)frame_geometry.bytes_per_sample;
+			if (frame_out->strides[i] < minimum)
+			{
+				llp_set_error(decoder->error, "frame_out.strides[%d] is %zu, needs at least %zu",
+				              i, frame_out->strides[i], minimum);
+				return LUNALUX_CODEC_ERR_SHORT_BUFFER;
+			}
+		}
+	}
+
+	if (decoder->packets_pushed == 0)
+	{
+		llp_dec_write_zero_frame(decoder, frame_out);
+		pyrowave_decoder_clear(decoder->pw);
+		llp_set_error(decoder->error, "no packets arrived for this frame; wrote the zero fill");
+		return LUNALUX_CODEC_OK;
+	}
+
+	int32_t result = llp_backend_decode(decoder, frame_out, to_surface);
+
+	decoder->packets_pushed = 0;
+	pyrowave_decoder_clear(decoder->pw);
+	return result;
+}
+
+const char *llp_decoder_last_error(lunalux_codec_decoder decoder)
+{
+	if (!llp_handle_valid(decoder, LLP_KIND_DECODER))
+		return "not a live decoder handle";
+	return decoder->error;
+}

@@ -22,8 +22,21 @@
 static const lunalux_codec_v1 g_describe = {
 	.abi_version = LUNALUX_CODEC_ABI_VERSION,
 
+	/* **CAP_SURFACE is a fact about the platform, not about the codec.**
+	 * Ruling 5 numbered `LUNALUX_CODEC_FRAME_IOSURFACE` 1 and said the next
+	 * platform takes the next number; Linux has not taken one, so a Linux
+	 * build has no surface frame kind it could be handed and does not claim
+	 * to take one. A host reads that here and hands over host planes. Saying
+	 * it in `describe` rather than failing later is the whole point of the
+	 * field -- ADR 0025's zero-copy path exists where the platform has one,
+	 * and a plugin that claimed it everywhere would be lying to the host
+	 * about what a frame costs. */
 	.capabilities = LUNALUX_CODEC_CAP_ENCODE | LUNALUX_CODEC_CAP_DECODE |
-	                LUNALUX_CODEC_CAP_SURFACE | LUNALUX_CODEC_CAP_HOST_PLANES,
+	                LUNALUX_CODEC_CAP_HOST_PLANES
+#if LLP_HAVE_SURFACES
+	                | LUNALUX_CODEC_CAP_SURFACE
+#endif
+	                ,
 
 	/* **Ruling 1**: `chroma_mask` is the set a *frame* handed to this codec
 	 * may be in -- not the set its bitstream carries. Those differ here,
@@ -52,7 +65,9 @@ static const lunalux_codec_v1 g_describe = {
 	/* ADR 0026 section 3: `video/pyrowave`, a private mapping, said plainly.
 	 * LunaLux-to-LunaLux only — no third party implements it. */
 	.media_subtype = "pyrowave",
-	.display_name = "PyroWave (Metal)",
+	/* Which implementation this build carries, in the field a human reads.
+	 * `src/backend.h` picks it; ADR 0028 is why there are two. */
+	.display_name = LLP_BACKEND_DISPLAY_NAME,
 	.plugin_version = LUNALUX_PYROWAVE_VERSION,
 
 	.encoder_create = llp_encoder_create,

@@ -1,0 +1,30 @@
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -252,7 +252,26 @@
+ 	device->device.timestamp_log([=](const std::string &tag, const TimestampIntervalReport &report)
+ 	{
+ 		char msg[256];
+-		snprintf(msg, sizeof(msg), "%s: %.3f ms per frame", tag.c_str(), report.time_per_frame_context * 1e3);
++		// LunaLux (C-10): report all three of Granite's figures, not just the
++		// per-frame-context one.
++		//
++		// `time_per_frame_context` is GPU time divided by how many times the
++		// device advanced its frame ring, and this message used to call that
++		// "per frame". The two are only the same number when the application
++		// advances the ring exactly once per video frame. A round trip through
++		// the C API advances it twice -- once on the encode side, once on the
++		// decode -- so the figure came out at half the real per-dispatch cost
++		// and read as a codec twice as fast as it is.
++		//
++		// `time_per_accumulation` is the honest per-dispatch cost, and each of
++		// these stages dispatches once per frame it processes. The ratio is
++		// printed too, so a reader can see at a glance which reading applies.
++		snprintf(msg, sizeof(msg),
++		         "%s: %.3f ms per dispatch, %.3f ms per frame context, %.3f dispatches per frame context",
++		         tag.c_str(),
++		         report.time_per_accumulation * 1e3,
++		         report.time_per_frame_context * 1e3,
++		         report.accumulations_per_frame_context);
+ 		cb(userdata, msg);
+ 	});
+ 

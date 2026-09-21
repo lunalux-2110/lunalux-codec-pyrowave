@@ -2,3 +2,9 @@
 *.dylib
 *.o
 .DS_Store
+
+# Building a vendored tree standalone -- which `vendor/VENDORING.md` tells a
+# re-vendorer to do, to run upstream's own conformance tests -- leaves a
+# build directory inside it. That is scratch, not vendored content.
+vendor/pyrowave/vulkan/build*/
+vendor/pyrowave/vulkan/Granite/build*/

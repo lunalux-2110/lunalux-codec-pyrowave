@@ -10,8 +10,39 @@ so nothing here forecloses a GPL consumer the way Apache-2.0 would (ADR 0003,
 amended 2026-09-13).
 
 
-PyroWave, vendored
-------------------
+What is vendored, and under what
+--------------------------------
+
+Since C-10 this repository carries **two** implementations of the same codec
+(ADR 0028): PyroWave's Metal port, which is what an arm64 macOS build links,
+and PyroWave's own Vulkan implementation with the Granite subset it needs,
+which is what a Linux build links. Each is described below. Every one of them
+is permissive and none is copyleft, which ADR 0003 requires and
+`scripts/license-check.sh` asserts.
+
+| tree | licence | linked by |
+|---|---|---|
+| `vendor/pyrowave/metal` | MIT | the macOS build |
+| `vendor/pyrowave/vulkan` | MIT | the Linux build |
+| `vendor/pyrowave/vulkan/Granite` | MIT | the Linux build |
+| `vendor/pyrowave/vulkan/Granite/third_party/volk` | MIT | the Linux build |
+| `vendor/pyrowave/vulkan/Granite/third_party/khronos/vulkan-headers` | Apache-2.0 OR MIT | the Linux build (headers only) |
+
+MoltenVK is **not** here and is not linked by either build. C-09 measured
+PyroWave's Vulkan path on macOS over MoltenVK and ADR 0028 section 3 kept the
+Metal port as the macOS primary on those numbers, so the Mac Vulkan backend
+was never built. MoltenVK is Apache-2.0, which is fine beside this repo's MIT
+(ADR 0003 -- it is a dependency, not a derivative), and it must be named here
+before anything ships that links it. Nothing does.
+
+The Vulkan loader is a **run-time** dependency of a Linux build and not a
+vendored one: `volk` resolves `libvulkan.so.1` with `dlopen`, so the loader
+that is on the machine is the one that gets used and none of it is
+distributed here.
+
+
+PyroWave's Metal port, vendored
+-------------------------------
 
 `vendor/pyrowave/` is a copy of the Metal port of PyroWave:
 
@@ -23,8 +54,8 @@ PyroWave, vendored
 
 Copied: `metal/` (the port itself, minus upstream's Xcode project, which is
 not part of this build), `bitstream/` (the format description), `LICENSE` and
-the top-level `README.md`. The Vulkan implementation, the shader transpiler,
-the evaluator and upstream's own tools are not copied and are not used.
+the top-level `README.md`. The shader transpiler, the evaluator and upstream's
+own tools are not copied and are not used.
 
 Two patches are applied to the vendored copy, both kept as files in
 `vendor/patches/` so the divergence from upstream is always readable as a
@@ -42,6 +73,81 @@ diff rather than having to be excavated from a merge:
     thousand; a plugin may not narrate its host's stderr about input it is
     contracted to tolerate. Upstream behaviour is unchanged unless
     `PYROWAVE_BITSTREAM_QUIET` is defined.
+
+PyroWave's Vulkan implementation, vendored
+------------------------------------------
+
+`vendor/pyrowave/vulkan/` is a copy of upstream's own tree at the same
+revision, which is where the Vulkan implementation lives -- the one upstream
+maintains, as against the Metal port it disclaims:
+
+    upstream   https://github.com/Themaister/pyrowave
+    revision   d2997ac172bdc00e29c58e3f2938acb7e94580bf (2026-09-10)
+    author     Hans-Kristian Arntzen
+    licence    MIT (vendor/pyrowave/vulkan/LICENSE)
+
+It links two libraries out of Granite (`granite-vulkan` and `granite-math`),
+which is why Granite is here too, at the revision `checkout_granite.sh` pins:
+
+    upstream   https://github.com/Themaister/Granite
+    revision   9d44761debb9ac31d8d800cac8b030a7a0390b7e
+    author     Hans-Kristian Arntzen
+    licence    MIT (vendor/pyrowave/vulkan/Granite/LICENSE)
+
+and with Granite, the two submodules `checkout_granite.sh` fetches and no
+others:
+
+    volk       https://github.com/zeux/volk
+               47cddf7ed97b94118a08aacb548a411188e016cc
+               Arseny Kapoulkine, MIT
+
+    Vulkan-Headers
+               https://github.com/KhronosGroup/Vulkan-Headers
+               11d6898377797e07dbd543aaaa367e4465074597
+               The Khronos Group Inc., "Apache-2.0 OR MIT"
+
+Apache-2.0 is permissive and fine beside this repo's MIT (ADR 0003), and the
+Khronos headers are dual licensed in any case, so the MIT arm applies on its
+own terms. No code from Vulkan-Headers is compiled into anything: it is
+declarations, and `volk` is the only part of that subtree that becomes object
+code.
+
+`vendor/VENDORING.md` records exactly which files were and were not copied,
+and why -- the short version is that upstream's development tooling, its
+evaluator, its regression baselines and the Granite subsystems a codec never
+touches (the renderer, SDL3, FSR2, the shader compilers) are all absent, which
+is what takes a 1.4 GB checkout down to under 7 MB.
+
+Three patches are applied to this copy, kept as files in
+`vendor/patches/vulkan/`:
+
+  * `p16-cpu-buffers.patch` — 16-bit samples through the CPU buffer entry
+    points: two more `pyrowave_cpu_buffer_format` values and the R16_UNORM
+    images behind them. The bitstream is depth-agnostic and upstream's CPU
+    helper was not; this is the same gap C-01's `10bit-metal-input.patch`
+    closed on the Metal side, and ADR 0026 section 4 makes it load-bearing
+    rather than a nicety.
+  * `capture-log-message.patch` — keeps the last error or warning the
+    implementation logged, instead of discarding it, and adds one entry point
+    to read it. Nothing is printed. Almost every failure inside PyroWave is
+    diagnosed in a log line and then returned as a bare result code, which is
+    how C-09 spent most of a day looking at `ERROR_GENERIC`; the plugin now
+    puts that line in the error string the ABI already promised.
+  * `report-per-dispatch-timings.patch` — the GPU timestamp report called its
+    per-frame-context figure "per frame". Those differ by however many times
+    the device advances its frame ring per video frame, which for a round trip
+    through the C API is twice, so every number it produced was half the real
+    cost. It now reports the per-dispatch figure, the per-frame-context figure
+    and the ratio between them.
+  * `zero-sign-bank-padding.patch` — the same defect, and the same fix, as the
+    Metal patch of that name: `shared_sign_bank` in `block_packing.comp` is
+    never initialised and is updated with atomics that preserve bits outside
+    their write mask, so leftover threadgroup memory went out on the wire as
+    the unused tail of each coded block's final sign word. Because the Vulkan
+    build compiles pre-generated SPIR-V rather than shader source, this patch
+    alone does not reach the build; `scripts/vendor-spirv.py` regenerates the
+    one affected module and the result is committed. See `vendor/VENDORING.md`.
+
 
 Upstream disclaims the Metal port: its README says it is an AI assisted port,
 that upstream "is not able to maintain or support this port beyond the

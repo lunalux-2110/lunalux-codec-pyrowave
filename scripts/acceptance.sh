@@ -1,7 +1,15 @@
 #!/bin/sh
-# The C-03 acceptance run, start to finish, unattended.
+# The acceptance run, start to finish, unattended, on either backend.
 #
 #   scripts/acceptance.sh
+#
+# ADR 0028 ships two implementations behind one ABI -- Metal on arm64 macOS,
+# Vulkan on Linux -- and this script runs whichever one this machine builds.
+# Two things below are the platform's answer rather than a preference, and
+# both are marked where they appear: whether there is a zero-copy surface
+# path to exercise (ruling 5 gave `IOSURFACE` a number and left the next
+# platform the next one), and which known-answer file the golden test is
+# held to (a known answer is per build, and there are two builds).
 #
 # It builds the dylib, drops it in a temporary codec directory the way a host
 # would find it, and drives every acceptance criterion in the brief:
@@ -11,8 +19,8 @@
 #      3-4 codes of 1023 on generator-class content) and C-01's encode cost.
 #   3. Loss tolerance: every Nth packet dropped before decode, up to all of
 #      them. The output is the contracted fill, never a crash, never a stall.
-#   4. Both frame paths are exercised -- IOSurface and host planes -- and both
-#      are declared in describe.
+#   4. Every frame path this platform's ABI has is exercised, and each one is
+#      declared in describe.
 #   5. The ABI discipline: null refused, double destroy a no-op, wrong-size
 #      buffers failed by name.
 #   6. Exactly ONE symbol is exported from the dylib (ruling 2).
@@ -37,17 +45,25 @@ ENGINE="${LUNALUX_ENGINE:-$REPO/../lunalux-engine}"
 CODEC_DIR="$(mktemp -d)"
 trap 'rm -rf "$CODEC_DIR"' EXIT INT TERM
 
-DYLIB="$REPO/build/lunalux-codec-pyrowave.dylib"
+case "$(uname -s)" in
+Darwin) PLUGIN="$REPO/build/lunalux-codec-pyrowave.dylib"
+        GOLDEN="$REPO/tests/golden-metal.txt"
+        HAVE_SURFACES=1 ;;
+Linux)  PLUGIN="$REPO/build/lunalux-codec-pyrowave.so"
+        GOLDEN="$REPO/tests/golden-vulkan.txt"
+        HAVE_SURFACES=0 ;;
+*)      echo "error: no PyroWave backend for $(uname -s); see ADR 0028." >&2; exit 1 ;;
+esac
 PROBE="$REPO/build/lunalux-codec-probe"
 
 echo "=== build ==="
 "$REPO/scripts/build.sh" >/dev/null
-echo "built $DYLIB"
+echo "built $PLUGIN"
 
 # A host finds plugins in a directory and loads each one; this is that
 # directory. The engine's own override flag is --codec-dir.
-cp "$DYLIB" "$CODEC_DIR/"
-INSTALLED="$CODEC_DIR/$(basename "$DYLIB")"
+cp "$PLUGIN" "$CODEC_DIR/"
+INSTALLED="$CODEC_DIR/$(basename "$PLUGIN")"
 echo "installed into a temporary codec dir: $CODEC_DIR"
 
 run() {
@@ -96,25 +112,49 @@ run "ABI discipline" landmines
 # fanned one does better, and a thermally loaded one is a real failure, not a
 # benchmark quirk (P-06 applies to GPU work too).
 # The same run the ceiling judges, thrown away. See `prime`.
-prime roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
-                --frames 40 --path gpu
+if [ "$HAVE_SURFACES" = 1 ]; then
+    prime roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
+                    --frames 40 --path gpu
 
-run "1080p 10-bit 4:4:4, IOSurface path" \
-    roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
-              --frames 40 --path gpu --max-encode-ms 2.8
+    run "1080p 10-bit 4:4:4, IOSurface path" \
+        roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
+                  --frames 40 --path gpu --max-encode-ms 2.8
 
-# The same picture through host planes. It must be pixel-identical and it is
-# expected to be slower: the staging copy C-01 priced at ~1.5 ms/frame is
-# exactly what ADR 0025 exists to let a GPU producer avoid.
-run "1080p 10-bit 4:4:4, host-planes path" \
-    roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
-              --frames 40 --path planes
+    # The same picture through host planes. It must be pixel-identical and it
+    # is expected to be slower: the staging copy C-01 priced at ~1.5 ms/frame
+    # is exactly what ADR 0025 exists to let a GPU producer avoid.
+    run "1080p 10-bit 4:4:4, host-planes path" \
+        roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
+                  --frames 40 --path planes
+else
+    # **No encode-time ceiling on this platform, deliberately.** The ceiling
+    # above is C-01's measured band for the Metal port's zero-copy path plus
+    # the brief's margin. Linux has no surface frame kind (ruling 5), so every
+    # frame here crosses PCIe as a host buffer, and C-09 measured what that
+    # does to a stopwatch: 11.979 ms wall around 0.273 ms of GPU work at 4K.
+    # A wall-clock ceiling on a transfer-bound path would be a measurement of
+    # the bus. The honest per-stage numbers come out of
+    # LUNALUX_PYROWAVE_GPU_STATS -- see research/c10-linux-vulkan.md.
+    prime roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
+                    --frames 40 --path planes
+
+    run "1080p 10-bit 4:4:4, host-planes path" \
+        roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
+                  --frames 40 --path planes
+
+    # 4K, which ADR 0028 section 4 put in scope and which the A6000 has the
+    # headroom for. Twenty frames, not forty: the quality floor is proved on
+    # the first one and the rest is bus time.
+    run "2160p 10-bit 4:4:4, host-planes path" \
+        roundtrip --width 3840 --height 2160 --depth 10 --chroma 444 \
+                  --frames 20 --path planes
+fi
 
 run "8-bit 4:2:0" \
     roundtrip --width 1280 --height 720 --depth 8 --chroma 420 --frames 20
 
 run "loss tolerance" loss
-run "known answer" golden --golden "$REPO/tests/golden.txt"
+run "known answer" golden --golden "$GOLDEN"
 
 # Ruling 1's crossing, across the real ABI. The engine's wire is 4:2:2 and
 # this bitstream has no 4:2:2 at all; the plugin advertises it and converts,

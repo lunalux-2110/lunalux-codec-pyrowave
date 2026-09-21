@@ -1,0 +1,34 @@
+--- a/shaders/block_packing.comp
++++ b/shaders/block_packing.comp
+@@ -223,6 +223,31 @@
+ 
+ void main()
+ {
++    // LunaLux: zero the sign bank before anything accumulates into it.
++    //
++    // append_sign_plane/flush_sign_plane update this array with atomicAnd and
++    // atomicOr, which by construction PRESERVE bits outside their write mask.
++    // Uninitialised, those surviving bits are leftover threadgroup memory from
++    // a previous dispatch, and they are written to the bitstream as the unused
++    // tail of a block's final sign word -- bytes that go out on the wire and
++    // that no decoder reads.
++    //
++    // Two consequences, both recorded in ADR 0026's 2026-09-14 consequences:
++    // identical input produced identical pictures but DIFFERENT wire bytes, so
++    // nothing could hash or compare a payload; and the bytes themselves were
++    // memory this frame never wrote, which has no business leaving the process
++    // in a datagram.
++    //
++    // 64 threads, 4 banks of 32 uints = 128 entries, so two each. The barrier
++    // is what makes it safe for a thread to zero a bank another thread will
++    // accumulate into. This is the same fix C-04 landed on the Metal port
++    // (vendor/patches/zero-sign-bank-padding.patch); the defect is upstream's
++    // and is in both implementations.
++    for (uint zero_i = gl_LocalInvocationIndex; zero_i < 128u; zero_i += 64u)
++        shared_sign_bank[zero_i >> 5u][zero_i & 31u] = 0u;
++    memoryBarrierShared();
++    barrier();
++
+     uint index = gl_SubgroupInvocationID + gl_SubgroupSize * gl_SubgroupID;
+     uint linear_block_32x32_index = index >> 4;
+     ivec2 block32x32_index = 2 * ivec2(gl_WorkGroupID.xy);

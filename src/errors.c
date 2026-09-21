@@ -1,6 +1,11 @@
 /* Per-instance error strings. Each instance owns one LLP_ERR_SIZE slot, which
  * is what makes `last_error`'s "valid until the next call on that instance"
- * true without any allocation. */
+ * true without any allocation.
+ *
+ * Mapping a `pyrowave_result` onto one of ours used to live here too; C-10
+ * moved it into each backend (`src/metal/errors.c`, `src/vulkan/errors.c`)
+ * because the two PyroWave C APIs do not share an error enumeration past
+ * -4. */
 
 #include <stdio.h>
 #include <string.h>
@@ -27,25 +32,4 @@ void llp_set_error(char *slot, const char *fmt, ...)
 	va_start(args, fmt);
 	vsnprintf(slot, LLP_ERR_SIZE, fmt, args);
 	va_end(args);
-}
-
-int32_t llp_from_pyrowave(char *slot, const char *what, pyrowave_result r)
-{
-	if (r == PYROWAVE_SUCCESS)
-		return LUNALUX_CODEC_OK;
-
-	llp_set_error(slot, "%s: %s (%d)", what, pyrowave_result_to_string(r), (int)r);
-
-	switch (r)
-	{
-	case PYROWAVE_ERROR_INVALID_ARGUMENT:
-		return LUNALUX_CODEC_ERR_UNSUPPORTED;
-	case PYROWAVE_ERROR_OUT_OF_HOST_MEMORY:
-	case PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY:
-		return LUNALUX_CODEC_ERR_NO_MEMORY;
-	case PYROWAVE_ERROR_CORRUPT_BITSTREAM:
-		return LUNALUX_CODEC_ERR_CORRUPT_PACKET;
-	default:
-		return LUNALUX_CODEC_ERR_BACKEND;
-	}
 }

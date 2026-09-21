@@ -26,7 +26,7 @@
 #include <stdint.h>
 
 #include "lunalux_codec.h"
-#include "pyrowave_metal.h"
+#include "backend.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -55,23 +55,25 @@ bool llp_handle_valid(const void *handle, llp_kind kind);
 /* True if it was live and is now forgotten; false if it was never ours. */
 bool llp_handle_unregister(void *handle, llp_kind kind);
 
-/* --- the shared PyroWave device (src/device.m) -------------------------
+/* --- the shared PyroWave device (the backend's own device.c/.m) --------
  *
  * Creating it compiles the pipelines, so it is expensive and shared. It is
- * reference counted by live instances and torn down with the last one. */
+ * reference counted by live instances and torn down with the last one.
+ *
+ * Opaque here: what a device *is* differs between the backends (the Metal
+ * one carries an `id<MTLDevice>` and a command queue beside PyroWave's
+ * handle; the Vulkan one is PyroWave's handle and nothing else), and the
+ * platform-independent half needs exactly one thing out of it -- the handle
+ * to hand to `pyrowave_encoder_create`. */
 
-typedef struct llp_device
-{
-	pyrowave_device pw;
-	void *mtl;            /* id<MTLDevice>, unretained here; the box holds it */
-	void *queue;          /* id<MTLCommandQueue> */
-} llp_device;
+typedef struct llp_device llp_device;
 
 /* NULL on failure, with `why` (256 bytes) filled in. */
 llp_device *llp_device_acquire(char *why, size_t why_size);
 void llp_device_release(llp_device *device);
+pyrowave_device llp_device_pw(const llp_device *device);
 
-/* --- errors (src/errors.c) --------------------------------------------- */
+/* --- errors (src/errors.c, and each backend's own) --------------------- */
 
 #define LLP_ERR_SIZE 256
 
@@ -80,8 +82,22 @@ void llp_set_error(char *slot, const char *fmt, ...) __attribute__((format(print
 /* The one slot behind the vtable's `create_error`. A failed create has no
  * instance to hang an error off, so both creates write here (ruling 6). */
 char *llp_create_error_slot(void);
-/* Maps a pyrowave_result onto ours and records the backend's own words. */
+/* Maps a pyrowave_result onto ours and records the backend's own words.
+ * Backend-local: the two implementations' result enumerations agree on 0 and
+ * -1..-4 and diverge after that, and the words come from each one's own
+ * spelling of them. */
 int32_t llp_from_pyrowave(char *slot, const char *what, pyrowave_result r);
+
+/* What a failed `pyrowave_decoder_push_packet` means.
+ *
+ * Its own call, because the answer is not `llp_from_pyrowave`'s. A packet
+ * that did not parse is `LUNALUX_CODEC_ERR_CORRUPT_PACKET` -- a counter for
+ * the host and normal input on a lossy path -- and the two backends do not
+ * spell that the same way underneath: the Metal port returns a dedicated
+ * `PYROWAVE_ERROR_CORRUPT_BITSTREAM`, and the Vulkan C API returns a bare
+ * `PYROWAVE_ERROR_INVALID_ARGUMENT` that would otherwise map to
+ * ERR_UNSUPPORTED and make loss look like misconfiguration. */
+int32_t llp_push_packet_result(char *slot, pyrowave_result r);
 
 /* --- config validation (src/config.c) ---------------------------------- */
 
@@ -138,7 +154,66 @@ void llp_chroma_upsample_h2(void *dst, size_t dst_stride, const void *src, size_
 void llp_chroma_downsample_h2(void *dst, size_t dst_stride, const void *src, size_t src_stride,
                               int chroma_width_422, int height, int bytes_per_sample);
 
-/* --- the instances (src/encoder.m, src/decoder.m) ----------------------
+/* --- the decoder instance, and the backend's half of it ----------------
+ *
+ * The struct is here rather than in `src/decoder.c` because the decode
+ * itself is the one thing in this plugin that is genuinely two different
+ * programs: Metal writes into `MTLTexture`s (the host's IOSurfaces when it
+ * brought some, staging textures otherwise) and reads them back, and Vulkan
+ * goes through PyroWave's own CPU-buffer entry point. Everything around it
+ * -- what is valid, what a missing packet means, what a 4:2:2 `frame_out`
+ * costs -- is shared, and shared means one copy.
+ *
+ * `backend` is whatever state that half needs, allocated lazily by the
+ * backend and released through `llp_backend_decoder_teardown`. The
+ * platform-independent half never looks inside it. */
+
+typedef struct llp_dec_backend llp_dec_backend;
+
+struct lunalux_codec_decoder_opaque
+{
+	lunalux_codec_config config;
+	/* The geometry PyroWave is configured for -- `config.chroma`'s. */
+	llp_geometry geometry;
+	llp_device *device;
+	pyrowave_decoder pw;
+
+	/* Planar scratch for a frame_out whose chroma is not the codec's -- a
+	 * 4:4:4 decode being written into a 4:2:2 frame (ruling 1). */
+	void *convert[3];
+	size_t convert_bytes[3];
+
+	llp_dec_backend *backend;
+
+	size_t packets_pushed;
+	char error[LLP_ERR_SIZE];
+};
+
+/* Ensure `dec->convert[i]` holds at least `bytes`. Shared because both
+ * backends land the codec's own geometry in it before downsampling. */
+bool llp_dec_ensure_convert(lunalux_codec_decoder dec, int i, size_t bytes);
+
+/* The documented fill for a frame nothing arrived for: zeros, everywhere.
+ * Reached both before a decode is attempted and after one failed, which is
+ * why a backend can call it too. */
+void llp_dec_write_zero_frame(lunalux_codec_decoder dec, const lunalux_codec_frame *frame);
+
+/* Run one decode into `frame_out`, which has already been validated.
+ * `to_surface` is only ever true where `LLP_HAVE_SURFACES` is 1. */
+int32_t llp_backend_decode(lunalux_codec_decoder dec, const lunalux_codec_frame *frame_out,
+                           bool to_surface);
+
+/* Release whatever `dec->backend` holds. Must tolerate never having been
+ * used: a decoder that was created and destroyed without decoding anything
+ * has no backend state at all. */
+void llp_backend_decoder_teardown(lunalux_codec_decoder dec);
+
+#if LLP_HAVE_SURFACES
+/* The documented zero fill, into platform surfaces rather than host planes. */
+void llp_backend_zero_surfaces(const lunalux_codec_frame *frame);
+#endif
+
+/* --- the instances (src/encoder.c, src/decoder.c) ----------------------
  *
  * These are the vtable's targets. Hidden, per ruling 2; `src/describe.c`
  * is the only file that names them, and it is the only file with an

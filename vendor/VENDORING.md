@@ -1,23 +1,28 @@
 # The vendored PyroWave
 
-`vendor/pyrowave/` is a committed copy of upstream's Metal port, not a
-submodule and not a fetch step. A clean clone builds with no network, which is
-the point: ADR 0015's amendment accepts one named risk — that upstream's own
-README says this port "may be removed entirely at some point" — and the
-mitigation is that we already have it.
+`vendor/pyrowave/` is a committed copy of upstream, not a submodule and not a
+fetch step. A clean clone builds with no network, which is the point: ADR
+0015's amendment accepts one named risk — that upstream's own README says the
+Metal port "may be removed entirely at some point" — and the mitigation is
+that we already have it.
 
-## What is here
+Since C-10 there are **two** trees here, because ADR 0028 ships two
+implementations of the same codec behind one ABI and a machine builds one of
+them:
 
-| path | what |
-|---|---|
-| `pyrowave/metal/` | The port: Objective-C++, MSL shaders already transpiled and committed upstream, and `pyrowave_metal.h`, the C API this plugin calls. Upstream's `pyrowave.xcodeproj` is dropped — it is not part of this build. |
-| `pyrowave/bitstream/bitstream.md` | The format description. Kept because it is the thing a re-port would be written from, and because it is where "chroma_resolution is one bit" is actually written down. |
-| `pyrowave/LICENSE` | MIT, Hans-Kristian Arntzen. |
-| `pyrowave/README.md` | Upstream's own, including the disclaimer on the Metal port. |
-| `patches/` | Our divergence, as diffs. |
+| path | what | built on |
+|---|---|---|
+| `pyrowave/metal/` | The Metal port: Objective-C++, MSL shaders already transpiled and committed upstream, and `pyrowave_metal.h`, the C API this plugin calls. Upstream's `pyrowave.xcodeproj` is dropped — it is not part of this build. | arm64 macOS |
+| `pyrowave/vulkan/` | Upstream's own tree at the same revision, which is where the maintained Vulkan implementation lives, plus the Granite subset it links. | Linux |
+| `pyrowave/bitstream/bitstream.md` | The format description. Kept because it is the thing a re-port would be written from, and because it is where "chroma_resolution is one bit" is actually written down. Shared by both — it is the same format. |  |
+| `pyrowave/LICENSE` | MIT, Hans-Kristian Arntzen. | |
+| `pyrowave/README.md` | Upstream's own, including the disclaimer on the Metal port. | |
+| `patches/` | Our divergence from the Metal tree, as diffs. | |
+| `patches/vulkan/` | Our divergence from the Vulkan tree, as diffs. | |
 
-Not copied, and not used: the Vulkan implementation, Granite, the shader
-transpiler, upstream's evaluator, viewer and benchmarks.
+Not copied, and not used: the shader transpiler, upstream's evaluator, viewer
+and benchmarks, and the great majority of Granite. What that comes to is in
+"The Vulkan tree" below.
 
 ## The pinned revision
 
@@ -28,6 +33,11 @@ transpiler, upstream's evaluator, viewer and benchmarks.
 This is the revision C-01 measured every number in its table against, which is
 why it is the revision this plugin ships: the quality floor and the timing
 ceiling in `scripts/acceptance.sh` are meaningless against a different one.
+
+**Both trees are that same revision.** `pyrowave/metal/` is the `metal/`
+subdirectory of it and `pyrowave/vulkan/` is the rest of it, so the two
+backends are two implementations of one codec at one commit rather than two
+codecs. Granite and its two submodules are pinned separately, below.
 
 ## The patches
 
@@ -83,100 +93,215 @@ calls behind `PYROWAVE_BITSTREAM_QUIET`, which this build defines; upstream's
 behaviour is unchanged when it is not defined. The host reads
 `LUNALUX_CODEC_ERR_CORRUPT_PACKET` instead, and can count it.
 
-## The Vulkan path (C-09, in progress)
+## The Vulkan tree
 
-ADR 0028 makes upstream's **Vulkan** implementation the reference and
-keeps whichever of Vulkan-via-MoltenVK and the Metal port is faster as
-the macOS primary. C-09 measured that (`research/c09-vulkan-measurements.md`)
-and **the Metal port stays Mac-primary on the numbers** — so `vendor/pyrowave/`
-below is still the shipping tree and still the Metal port.
+ADR 0028 makes upstream's **Vulkan** implementation the reference, and section
+2 makes it the primary on Linux outright. C-09 answered the question that was
+blocking the ADR (it runs on macOS over MoltenVK, and the Metal port is still
+faster there — see `research/c09-vulkan-measurements.md`) and vendored
+nothing. C-10 vendored it, Linux-first.
 
-**Nothing of the Vulkan implementation is vendored yet**, and that is a
-deliberate stopping point rather than an oversight. What the Vulkan path
-needs is a much larger vendor than the Metal one:
+### The revisions
 
 | tree | revision | why |
 |---|---|---|
-| `pyrowave` (main, not `metal/`) | `d2997ac` — the same revision already pinned below | the codec |
-| `Granite` | `9d44761d` | `pyrowave` links `granite-vulkan` and `granite-math`; there is no smaller unit |
-| `Granite/third_party/volk` | `47cddf7e` | Vulkan entry-point loader |
-| `Granite/third_party/khronos/vulkan-headers` | `11d68983` | Apache-2.0 |
+| `pyrowave/vulkan` | `d2997ac` — the same revision pinned above | the codec |
+| `pyrowave/vulkan/Granite` | `9d44761d` | `pyrowave` links `granite-vulkan` and `granite-math`; there is no smaller unit |
+| `.../Granite/third_party/volk` | `47cddf7e` | Vulkan entry-point loader, and the only part of the Khronos subtree that becomes object code |
+| `.../Granite/third_party/khronos/vulkan-headers` | `11d68983` | Apache-2.0 OR MIT; headers only |
 
-`checkout_granite.sh` fetches exactly those two submodules and no more,
-which is what keeps this tractable — a full Granite checkout is 1.4 GB
-and most of it (SDL3, FSR2, the renderer) the codec never touches. Note
-that `PYROWAVE_DEVEL=ON` *does* want those trees and therefore does not
-configure on macOS; the library-only default is what builds and what a
-plugin would link.
+`checkout_granite.sh` fetches exactly those two submodules and no more, which
+is what keeps this tractable. Everything else Granite carries — SDL3,
+Fossilize, glslang, spirv-tools, FSR2, astc-encoder, oboe — is a submodule
+this build never initialises, and a full recursive checkout is 1.4 GB.
 
-Shaders need no toolchain: `shaders/slangmosh.hpp` is committed upstream
-as pre-generated SPIR-V, so there is no `slangc` step to reproduce.
+### What was dropped, and what that came to
 
-### The two patches, already written
+A checkout of all four trees is about 1.5 GB of working tree and 900 MB of
+git objects. What is committed here is **under 7 MB**, and the difference is
+all things the plugin does not compile:
 
-`patches/granite/` carries them at the revisions above, and both are
-described at length in `research/c09-vulkan-measurements.md` §1.
+| dropped | size | why |
+|---|---|---|
+| Granite's uninitialised submodules | ~1.4 GB | never fetched; see above |
+| `Granite/{renderer,ui,scene-export,video,audio,physics,tests,tools,viewer,slangmosh,assets,network}` | ~9 MB | none is reached at this configuration. The `add_subdirectory` calls for them are inside `if()`s this build turns off, and `tests`/`viewer`/`tools` are behind `if (TARGET granite-renderer)`, which is off. |
+| `vulkan-headers/{registry,tests}` and the C++ bindings (`include/vulkan/*.hpp`, `*.cppm`) | ~41 MB | the build includes `vulkan_core.h` and the other C headers. `vulkan.hpp` and friends are the C++ bindings and nothing here uses them. |
+| `pyrowave/{eval-results,assets}` and the DEVEL-only tools (`bench.cpp`, `viewer.cpp`, `evaluator.cpp`, `encode.cpp`, `decode.cpp`, `encode_desktop.cpp`, `psnr.cpp`, `sandbox.cpp`) | ~6 MB | `PYROWAVE_DEVEL=ON` wants Granite's SDL3 and FSR2 trees, which are not fetched, so none of this can build here anyway. `eval-results` is kept as an empty directory because an INTERFACE target points an include path at it. |
+| `pyrowave/vulkan/metal` and `pyrowave/vulkan/bitstream` | ~0.5 MB | already vendored once, as `pyrowave/metal` and `pyrowave/bitstream`. Two copies of a tree are two things to keep in step. |
+| upstream's own `.gitignore` files, in all four trees | — | **This one is not about size.** `pyrowave/vulkan/.gitignore` contains `/Granite`, because upstream creates that directory with a script rather than committing it. A nested `.gitignore` wins over the repository's own for paths beneath it and a parent directory's exclusion cannot be undone by a negation, so leaving them in place silently kept 341 of the 396 vendored files out of the commit. A vendored tree is committed content, not a working checkout; it has no use for upstream's build hygiene. `.gitignore` at the top of this repo covers the one case that mattered — a build directory left inside a vendored tree by someone running upstream's conformance tests. |
 
-**`darwin-sleep-until.patch`** — Granite's `sleep_until_nsecs` calls
-`clock_nanosleep(TIMER_ABSTIME)`, which Darwin does not have. Re-derives
-the remaining interval and uses `nanosleep`, so an interrupted sleep
-still resumes toward the same instant. One function; it was the **only**
-compile error in the whole tree on macOS.
+`pyrowave_c_test.cpp`, `pyrowave_c_interop_test.cpp` and
+`pyrowave_device_validation.cpp` are **kept** even though this plugin's build
+never compiles them: they are upstream's own conformance tests, and
+`VENDORING`'s advice on a re-vendor is to run them. Building the vendored tree
+standalone (`cmake -S vendor/pyrowave/vulkan -B /tmp/pw && cmake --build
+/tmp/pw && /tmp/pw/pyrowave-c-test`) is what produces them.
 
-**`moltenvk-subgroup-size.patch`** — the load-bearing one. Metal cannot
-require a SIMD width, so MoltenVK reports `requiredSubgroupSizeStages ==
-0`, and Granite's `supports_subgroup_size_log2` then refuses every
-subgroup size PyroWave asks for. The encoder will not create at all. The
-width *is* delivered — a full-subgroup compute dispatch on Apple silicon
-gets the reported `subgroupSize` of 32 — so the patch accepts the case
-where the requested range contains it.
+### The patches
 
-That is an assumption MoltenVK does not guarantee, which is why it is
-carried with a test rather than a hope: upstream's `pyrowave-c-test`
-(eight round-trip variants, the error-handling tests, a 100-iteration 4K
-stability run) **passes on MoltenVK with it and cannot start without
-it**. Any re-vendor must re-run that binary on a Mac, not just build it.
-If Apple ships a GPU whose compute SIMD width is not its reported
-`subgroupSize`, that test is what will say so.
+`patches/vulkan/` carries four, and all four apply cleanly to the pinned
+revisions in the order listed. Three touch `pyrowave_c.cpp` and/or
+`pyrowave.h`; one touches a shader and has a build step behind it.
 
-Neither patch has been offered upstream; the Darwin one is a plain
-portability fix and probably should be.
+**`p16-cpu-buffers.patch`** — the same gap C-01's `10bit-metal-input.patch`
+closed on the Metal side, in the Vulkan C API's CPU-buffer entry points. They
+hardwired 8-bit planes while the bitstream is depth-agnostic ("There is no
+distinction for 8-bit and 10-bit. The decoding process is defined in
+floating-point."). The patch adds `PYROWAVE_CPU_BUFFER_FORMAT_YUV420P16` and
+`YUV444P16` — deliberately the same names and the same values (3 and 4) the
+Metal patch uses, so the plugin's shared encoder file picks a format with one
+expression on both platforms — and makes the staged images `R16_UNORM` when
+the format is one of them. It also fixes a latent unit bug that only a 16-bit
+plane can reach: the decode readback passed a byte stride to
+`copy_image_to_buffer`'s `row_length`, which is counted in texels.
 
-### MoltenVK is a runtime dependency, not a vendored one
+ADR 0026 section 4 carries 10-bit end to end, so without this patch the Linux
+backend could not carry a LunaLux frame at all.
 
-It is `brew install molten-vk` (1.4.2, **Apache-2.0**) plus
-`vulkan-loader` and `vulkan-headers`. Apache-2.0 is permissive and fine
-beside this repo's MIT (ADR 0003) — it is a dependency, not a derivative
-— but `NOTICE` must name it before anything ships that links it, and it
-does not yet, because nothing here links it yet.
+**`capture-log-message.patch`** — the one C-09 asked for. The C API installs
+a logger that discards every message, so a failure inside the implementation
+reaches the caller as a bare result code with the sentence explaining it
+thrown away; C-09 lost most of a day to `ERROR_GENERIC` while the line naming
+the failed device check was being dropped on the floor. The patch keeps the
+last error or warning in thread-local storage and adds
+`pyrowave_get_last_log_message` / `pyrowave_clear_last_log_message` to read
+it. **Nothing is printed** — that matters, because a plugin loaded into
+someone else's process may not narrate their stderr, and on a lossy receive
+path the parse failures arrive by the thousand. `src/vulkan/errors.c` appends
+the line to the error string the ABI already promised (ruling 6).
+
+This is also why the Vulkan tree needs no equivalent of
+`quiet-bitstream-log.patch`: the Vulkan decoder reports parse failures
+through the same logger rather than with `fprintf`, so capturing it is
+already the quiet behaviour.
+
+**`report-per-dispatch-timings.patch`** — `pyrowave_device_report_performance_stats`
+labelled its figure "ms per frame" when it was Granite's
+`time_per_frame_context`: GPU time divided by how many times the device
+advanced its frame ring. Those coincide only if the application advances the
+ring once per video frame, and a round trip through the C API advances it
+twice — once encoding, once decoding — so every number it produced was half
+the real per-dispatch cost. C-10 caught this by measuring 0.069 ms for a
+1080p 4:2:0 encode that C-09 had measured at 0.142 and refusing to believe
+the plugin was twice as fast as the bench. The patch reports all three of
+Granite's figures and names them.
+
+**`zero-sign-bank-padding.patch`** — the same defect and the same fix as the
+Metal patch of that name, in `shaders/block_packing.comp`. `shared_sign_bank`
+is never initialised and is updated with `atomicAnd`/`atomicOr`, which by
+construction preserve bits outside their write mask, so leftover threadgroup
+memory was written into the bitstream as the unused tail of each coded block's
+final sign word. `lunalux-codec-probe determinism` fails without it on Linux
+exactly as it did on macOS before C-04: same input, same picture, three
+different wire hashes.
+
+### The shader that has a build step behind it
+
+`zero-sign-bank-padding.patch` is the one thing in this repository that
+breaks the no-toolchain property, and it is worth being explicit about.
+
+Upstream commits `pyrowave/vulkan/shaders/slangmosh.hpp` as **pre-generated
+SPIR-V**, which is why a clean clone needs no `slangc` and no `glslang`: the
+shaders are already compiled. A patch to `block_packing.comp` therefore does
+not reach the build on its own. `scripts/vendor-spirv.py` closes that gap: it
+compiles the patched shader with `glslangValidator`, appends the module to
+`spirv_bank` and rewrites the one `request_program` call that names it. The
+result is committed, so everyone who clones afterwards still needs no shader
+toolchain.
+
+    scripts/vendor-spirv.py block_packing
+
+Three things a re-vendorer needs to know:
+
+1. **The committed header is an artifact of one glslang.** The version in the
+   tree now was produced by **glslang 11:16.2.0** (Ubuntu's `glslang-tools`)
+   on the-brain. SPIR-V from two glslang versions is not byte-identical, so
+   regenerating will move `tests/golden-vulkan.txt`'s byte total if the
+   compiler's output differs enough to change packing — and that is a real
+   finding to write down, not a file to quietly rewrite.
+2. **The module is appended, not spliced in place**, so no other shader's
+   offset in the bank moves. The superseded words stay where they are, about
+   12 KB of dead weight in a 300 KB bank. That is the price of a diff that a
+   human can read.
+3. **The reflection bank is not regenerated and does not need to be**: it is
+   Granite's serialised descriptor layout, and zeroing a shared array changes
+   no binding. A future patch that changes a binding is not this script's
+   business — regenerate with upstream's own `slangmosh.sh`, which wants
+   Granite's shader-compiler submodules and therefore a much larger checkout.
+
+### MoltenVK is still not here
+
+It is a Homebrew formula (`molten-vk`, **Apache-2.0**) and nothing in this
+repository links it: ADR 0028 section 3 kept the Metal port as the macOS
+primary, so the Mac Vulkan backend C-09 proved possible was never built.
+Apache-2.0 is permissive and fine beside this repo's MIT (ADR 0003) — it is a
+dependency, not a derivative — but `NOTICE` must name it before anything ships
+that links it, and it correctly does not yet.
 
 ## Moving to a new revision
 
-`scripts/vendor-pyrowave.sh --rev <sha>` fetches, patches and replaces the
-tree. It is not a chore — read this first:
+`scripts/vendor-pyrowave.sh --rev <sha>` fetches, patches and replaces both
+trees. It is not a chore — read this first:
 
 1. **A patch that no longer applies is the news, not the obstacle.** If
    upstream took the 10-bit change, delete our patch and say so here. If
    upstream restructured around it, that is the fork-or-re-port decision ADR
    0015's amendment named, and it wants an architect, not a fixup.
-2. **Re-run `scripts/build.sh`.** The golden test compares the decoded
-   picture for a fixed input against `tests/golden.txt`. If it fails, the
-   codec's output moved: say so in the commit message, look at whether the
-   quality floor still holds, and only then regenerate the file.
-3. **Update the revision in three places**: this file, `NOTICE`, and the
-   default in `scripts/vendor-pyrowave.sh`.
-4. **Re-measure.** `scripts/acceptance.sh` enforces C-01's numbers. A new
+2. **Re-run `scripts/vendor-spirv.py block_packing`.** A fresh Vulkan tree
+   has upstream's SPIR-V in it, which does not carry the sign-bank fix. Skip
+   this and `lunalux-codec-probe determinism` fails on Linux — which is the
+   good outcome, because the bad one is not noticing.
+3. **Re-run `scripts/build.sh` on both platforms.** The golden test compares
+   the decoded picture for a fixed input against `tests/golden-metal.txt` or
+   `tests/golden-vulkan.txt` — one per backend, because a known answer is a
+   known answer for one build's bitstream. If it fails, the codec's output
+   moved: say so in the commit message, look at whether the quality floor
+   still holds, and only then regenerate the file. `scripts/linux-build.sh`
+   is how a Mac runs the Linux half.
+4. **Re-run `scripts/license-check.sh`.** A re-vendor is when a new tree with
+   a new licence arrives.
+5. **Update the revisions in three places**: this file, `NOTICE`, and the
+   defaults in `scripts/vendor-pyrowave.sh`.
+6. **Re-measure.** `scripts/acceptance.sh` enforces C-01's numbers. A new
    revision that misses them is a finding for SESSION-NOTES, not a ceiling to
    raise.
 
 ## Build coupling
 
-This repo does **not** `add_subdirectory` upstream's `metal/CMakeLists.txt`,
-because that builds a second `.dylib` and a codec plugin is one file a host
-dlopens out of a directory. The top-level `CMakeLists.txt` instead compiles
-upstream's four source files into a static archive, mirroring upstream's
-compile settings in a block marked as such. Two deliberate differences:
-`PYROWAVE_EXPORT_SYMBOLS` is not defined, so nothing of PyroWave's is exported
-from our dylib, and `PYROWAVE_BITSTREAM_QUIET` is. Those twelve lines are the
-only build coupling a re-vendor has to check; `scripts/build.sh` fails if the
-exported symbol list ever stops being the ABI and nothing else.
+The two trees are coupled to our build differently, and the difference is
+about size rather than taste.
+
+**The Metal tree is compiled here.** This repo does **not**
+`add_subdirectory` upstream's `metal/CMakeLists.txt`, because that builds a
+second `.dylib` and a codec plugin is one file a host dlopens out of a
+directory. The top-level `CMakeLists.txt` instead compiles upstream's four
+source files into a static archive, mirroring upstream's compile settings in
+a block marked as such. Two deliberate differences: `PYROWAVE_EXPORT_SYMBOLS`
+is not defined, so nothing of PyroWave's is exported from our dylib, and
+`PYROWAVE_BITSTREAM_QUIET` is. Those twelve lines are the only build coupling
+a re-vendor has to check there.
+
+**The Vulkan tree is added as a subdirectory**, because it is not four files:
+it is PyroWave plus `granite-vulkan`, sixty-odd sources across eleven
+directories behind a page of `GRANITE_*` options, and re-authoring that here
+would be the trap the paragraph above avoids in the small and walks into in
+the large. So `CMakeLists.txt` sets the same cache variables upstream's own
+library-only branch sets — copied from it, with a comment saying so — and
+then adds `Granite` and `pyrowave` with `EXCLUDE_FROM_ALL`. Two settings are
+ours rather than upstream's: `GRANITE_HIDDEN` (so nothing of Granite's
+reaches our exported surface) and `GRANITE_POSITION_INDEPENDENT` (a static
+archive linked into a shared library has to be PIC).
+
+One translation unit is still compiled by hand on that side:
+`pyrowave_c.cpp`, the C API itself, which upstream only ever builds into its
+own shared library. Same reasoning as the Metal tree — we want the object
+code, not a second file to ship — and same care about
+`PYROWAVE_EXPORT_SYMBOLS`, which is again not defined.
+
+**The one-symbol assertion holds on both**, and needs more help on Linux:
+hidden visibility is enough on Darwin, and on Linux `src/exports.map` is a
+version script that makes the claim once for the whole link, because a shared
+object otherwise carries the linker's own names and whatever vague-linkage
+C++ symbols two static archives contributed. `-Wl,--no-undefined` is there
+too, so a missing translation unit fails the build rather than the host's
+`dlopen`. `scripts/build.sh` asserts the result on both platforms.
