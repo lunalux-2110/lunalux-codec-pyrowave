@@ -1,0 +1,19 @@
+/* The ABI, and nothing else.
+ *
+ * Ruling 2 (`codec-plugin.md`): the whole exported surface of a plugin is
+ * one symbol, `lunalux_codec_describe_v1`, and everything else reaches the
+ * host as a function pointer in the struct it returns.
+ *
+ * Hidden visibility gets most of the way there on its own, and on Darwin it
+ * gets all of the way. On Linux it does not: the link pulls in a static
+ * archive of PyroWave and Granite, whose vague-linkage symbols (template
+ * instantiations, inline functions, typeinfo) are emitted in every object
+ * that needs them and are not all reached by -fvisibility=hidden, and the
+ * linker adds names of its own besides. This file is the stronger statement
+ * -- one global, everything else local -- made once for the whole link.
+ * `scripts/build.sh` then asserts it held.
+ */
+{
+	global: lunalux_codec_describe_v1;
+	local: *;
+};

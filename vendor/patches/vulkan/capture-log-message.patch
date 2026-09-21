@@ -1,0 +1,98 @@
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -72,6 +72,17 @@
+ // This entry point is stable.
+ PYROWAVE_PUBLIC_API void pyrowave_get_api_version(uint32_t *major, uint32_t *minor, uint32_t *patch);
+ 
++// The last error or warning the implementation logged on this thread, or an
++// empty string. Never NULL, and valid until the next pyrowave call on this
++// thread.
++//
++// Most failures inside the implementation are diagnosed in a log line and
++// then reported to the caller as a bare result code, which leaves an
++// embedder with PYROWAVE_ERROR_GENERIC and nowhere to go. This is where that
++// line went. Nothing is ever printed.
++PYROWAVE_PUBLIC_API const char *pyrowave_get_last_log_message(void);
++PYROWAVE_PUBLIC_API void pyrowave_clear_last_log_message(void);
++
+ // Device API.
+ PYROWAVE_PUBLIC_API pyrowave_result pyrowave_create_default_device(pyrowave_device *device);
+ 
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -9,15 +9,55 @@
+ #include "pyrowave_decoder.hpp"
+ #include "pyrowave_encoder.hpp"
+ #include "logging.hpp"
++#include <string.h>
++#include <stdio.h>
+ 
+ using namespace Granite;
+ using namespace Vulkan;
+ using namespace PyroWave;
+ 
++// LunaLux (C-10): keep the last error line instead of dropping it.
++//
++// Every diagnosis of *why* a call failed is written through Granite's LOGE
++// and was then swallowed here, so an embedder saw a bare
++// PYROWAVE_ERROR_GENERIC with the reason discarded. That is most of what made
++// bringing the encoder up on a new Vulkan implementation slow: the line
++// saying which device check failed existed and went nowhere.
++//
++// This keeps errors and warnings -- not the informational chatter, which
++// would otherwise overwrite the error that mattered -- in thread-local
++// storage, readable through pyrowave_get_last_log_message(). Nothing is
++// printed: a library loaded into someone else's process still does not
++// narrate their stderr.
++static thread_local char last_log_message[512];
++
++static bool tag_is_diagnostic(const char *tag)
++{
++	return tag && (strncmp(tag, "[ERROR]", 7) == 0 || strncmp(tag, "[WARN]", 6) == 0);
++}
++
+ struct NullLogger : Util::LoggingInterface
+ {
+-	bool log(const char *, const char *, va_list) override
++	bool log(const char *tag, const char *fmt, va_list va) override
+ 	{
++		if (tag_is_diagnostic(tag))
++		{
++			char line[sizeof(last_log_message)];
++			va_list copy;
++			va_copy(copy, va);
++			int n = vsnprintf(line, sizeof(line), fmt, copy);
++			va_end(copy);
++			if (n > 0)
++			{
++				// Granite's lines end in a newline; an error string is not a line.
++				size_t len = strlen(line);
++				while (len && (line[len - 1] == '\n' || line[len - 1] == '\r'))
++					line[--len] = '\0';
++				if (len)
++					snprintf(last_log_message, sizeof(last_log_message), "%s", line);
++			}
++		}
++
+ #ifdef VULKAN_DEBUG
+ 		return false;
+ #else
+@@ -34,8 +74,18 @@
+ 	*major = PYROWAVE_API_VERSION_MAJOR;
+ 	*minor = PYROWAVE_API_VERSION_MINOR;
+ 	*patch = PYROWAVE_API_VERSION_PATCH;
++}
++
++const char *pyrowave_get_last_log_message(void)
++{
++	return last_log_message;
+ }
+ 
++void pyrowave_clear_last_log_message(void)
++{
++	last_log_message[0] = '\0';
++}
++
+ struct pyrowave_device_opaque
+ {
+ 	Context context;

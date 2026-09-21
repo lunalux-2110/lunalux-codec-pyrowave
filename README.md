@@ -1,15 +1,30 @@
 # LunaLux PyroWave codec plugin
 
 A codec plugin for [LunaLux 2110](https://github.com/lunalux2110): one
-`.dylib` that a LunaLux engine loads at runtime and uses to turn frames into
-ST 2110-22 payload bytes and back.
+library file that a LunaLux engine loads at runtime and uses to turn frames
+into ST 2110-22 payload bytes and back.
 
 It wraps **[PyroWave](https://github.com/Themaister/pyrowave)** — an
-MIT-licensed, entropy-coder-free CDF 9/7 wavelet codec — through its Metal
-port, vendored here at a pinned revision.
+MIT-licensed, entropy-coder-free CDF 9/7 wavelet codec — vendored here at a
+pinned revision.
 
-**arm64 macOS only.** PyroWave's Metal port needs the Apple7 GPU family, so
-Intel and AMD Macs are out.
+**Two backends, one ABI** (ADR 0028). Which one a machine builds is decided
+at build time and nowhere else:
+
+| platform | backend | why |
+|---|---|---|
+| arm64 macOS | PyroWave's **Metal** port | measured faster than Vulkan-over-MoltenVK on an M2 — 2.601 ms against 4.671 for a 1080p encode — so it stays the Mac primary as a documented choice (ADR 0028 §3) |
+| Linux | PyroWave's own **Vulkan** implementation | the maintained upstream path, and native on Linux with no translation layer (ADR 0028 §2) |
+
+arm64 only on macOS: PyroWave's Metal port needs the Apple7 GPU family, so
+Intel and AMD Macs are out. x86-64 Linux with any Vulkan 1.3 driver is
+expected to work; what has been measured is an RTX A6000.
+
+A host sees no difference between the two beyond what `describe` says. The
+one place it shows is the zero-copy frame path: Darwin has a platform-surface
+frame kind in the ABI and Linux does not yet, so a Linux build does not claim
+`CAP_SURFACE` and takes host planes. See "Measured" below for what that
+costs.
 
 ## Why this is a separate repo
 
@@ -29,9 +44,11 @@ LunaLux without asking us. This repo is the first one, and the worked example.
 
 - **Encodes and decodes** 4:4:4 and 4:2:0, 8-bit and 10-bit, up to 16384
   square (the bitstream's own limit).
-- **Takes a frame from the GPU or from host memory.** An IOSurface-backed
-  frame costs no staging copy at all, which is the ~1.9 ms/frame at 1080p
-  4:4:4 10-bit that ADR 0025 exists to stop a GPU producer paying.
+- **Takes a frame from the GPU or from host memory**, where the platform has
+  a GPU frame kind. On macOS an IOSurface-backed frame costs no staging copy
+  at all, which is the ~1.9 ms/frame at 1080p 4:4:4 10-bit that ADR 0025
+  exists to stop a GPU producer paying. On Linux there is no such frame kind
+  in the ABI yet and every frame crosses as host memory.
 - **Reports the packet count before any packet is taken**, because the
   ST 2110-21 pacer needs N at frame start.
 - **Tolerates loss by contract.** Packets arrive in any order, or not at all;
@@ -42,6 +59,8 @@ Those are the engine's, on the other side of the boundary — that separation
 is ADR 0015.
 
 ## Measured
+
+### macOS, Metal backend
 
 1920x1080, 4:4:4, 10-bit, on an M2 Air (fanless, otherwise idle), through the
 IOSurface path, on the probe's own test picture:
@@ -60,27 +79,59 @@ smallest thing a packet can carry, so a block bigger than the boundary comes
 back whole. C-01 measured 1592 bytes. The payload format splits it
 (ADR 0026 section 2); this plugin reports it honestly.
 
-`scripts/acceptance.sh` re-measures all of it and fails if the quality floor
-or the encode ceiling moves.
+### Linux, Vulkan backend
+
+On an RTX A6000, GPU interval per frame — which is the honest number here,
+because a Linux build has no zero-copy path and its wall clock is dominated
+by getting the frame across PCIe:
+
+| | encode | decode | wall-clock encode |
+|---|---|---|---|
+| 1080p 4:2:0 8-bit | 0.135 ms | 0.066 ms | 1.081 ms |
+| 1080p 4:4:4 10-bit | **0.184 ms** | **0.115 ms** | 3.338 ms |
+| 2160p 4:2:0 8-bit | 0.324 ms | 0.197 ms | 14.471 ms |
+| 2160p 4:4:4 10-bit | **0.447 ms** | **0.367 ms** | 60.916 ms |
+
+At 60 fps that is 1.1 % of the GPU per 1080p 4:4:4 10-bit encode and 2.7 % at
+4K. The wall-clock column is the gap the missing GPU frame path leaves:
+**1080p is comfortable through this ABI on Linux and 4K is not**, and the
+codec is not what makes it so. `research/c10-linux-vulkan.md` has the full
+tables, the per-stage breakdown, and the evidence for where the wall-clock
+time actually goes.
+
+`scripts/acceptance.sh` re-measures all of it on whichever backend this
+machine builds, and fails if the quality floor or (on macOS) the encode
+ceiling moves.
 
 ## Build
 
 ```sh
 scripts/build.sh          # cmake + ctest, about a second of tests
 scripts/acceptance.sh     # the whole acceptance run, unattended
+scripts/license-check.sh  # the vendored trees' licences, asserted
 ```
 
-No network and no fetch step: PyroWave is committed under `vendor/`. See
-[vendor/VENDORING.md](vendor/VENDORING.md) for the pinned revision, the two
-patches carried on top of it, and what to do when moving to a new one.
+and from a Mac, for the other backend:
 
-The build is CMake because the vendored port is a CMake project whose sources
-are Objective-C++ with ARC and a generated MSL header — a Makefile would mean
-re-authoring upstream's build and then keeping the two in step forever. What
-this repo does *not* do is build upstream's own target: that produces a second
-`.dylib`, and a codec plugin should be one file. The port is compiled into a
-static archive and linked in, so `lunalux-codec-pyrowave.dylib` is
-self-contained and exports exactly one symbol, the ABI entry point.
+```sh
+scripts/linux-build.sh [host]   # rsync to a Linux box, build and test there
+```
+
+No network and no fetch step: both PyroWave trees are committed under
+`vendor/`, at under 7 MB against the 1.5 GB a full checkout of them would be.
+See [vendor/VENDORING.md](vendor/VENDORING.md) for the pinned revisions, the
+patches carried on top of them, what was dropped and why, and what to do when
+moving to a new revision.
+
+The build is CMake because both vendored trees are CMake projects with
+generated shader headers and compile settings of their own — a Makefile would
+mean re-authoring upstream's build and then keeping the two in step forever.
+What this repo does *not* do is build upstream's own shared-library target:
+that produces a second file, and a codec plugin should be one. Upstream's
+sources are compiled into static archives and linked in, so the plugin is
+self-contained and exports exactly one symbol, the ABI entry point —
+enforced on Linux with a version script and asserted on both platforms by
+`scripts/build.sh`.
 
 ## Install
 
@@ -91,6 +142,9 @@ with `--codec-dir` as an override for tests.
 mkdir -p ~/Library/Application\ Support/LunaLux/codecs
 cp build/lunalux-codec-pyrowave.dylib ~/Library/Application\ Support/LunaLux/codecs/
 ```
+
+A Linux build produces `build/lunalux-codec-pyrowave.so`; the engine's
+`--codec-dir` takes it the same way.
 
 ## Interop, honestly
 
@@ -109,12 +163,17 @@ archive it is not, and nothing here pretends otherwise.
 ## Layout
 
 ```
-include/lunalux_codec.h   the ABI, provisional (see CLAUDE.md)
-src/                      the plugin shim
-tools/probe.m             a minimal host: dlopen, dlsym, drive, measure
-tests/                    the chroma unit test and the known answer
-vendor/                   PyroWave's Metal port, pinned and patched
-scripts/                  build, acceptance, re-vendor
+include/lunalux_codec.h   the ABI, a copy of the engine's (see CLAUDE.md)
+src/                      the plugin shim -- everything not platform-specific
+src/backend.h             where the line between the two backends is drawn
+src/metal/                the Darwin half: IOSurfaces, MTLTextures, readback
+src/vulkan/               the Linux half: the device, the decode, the errors
+tools/probe.c             a minimal host: dlopen, dlsym, drive, measure
+tests/                    the chroma unit test and one known answer per backend
+vendor/pyrowave/metal/    PyroWave's Metal port, pinned and patched
+vendor/pyrowave/vulkan/   PyroWave's Vulkan implementation + Granite, ditto
+research/                 what each measurement brief actually found
+scripts/                  build, acceptance, licence audit, re-vendor
 ```
 
 ## Licence

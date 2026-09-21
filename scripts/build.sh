@@ -1,31 +1,48 @@
 #!/bin/sh
-# Build the plugin and run its tests. arm64 macOS.
+# Build the plugin and run its tests.
 #
 #   scripts/build.sh [extra cmake -D flags...]
 #
-# Everything the build needs is in this repo: PyroWave's Metal port is
-# vendored under vendor/ at a pinned revision, so there is no fetch step and
-# no network. Output:
-#   build/lunalux-codec-pyrowave.dylib
+# Everything the build needs is in this repo: both PyroWave implementations
+# are vendored under vendor/ at a pinned revision, so there is no fetch step
+# and no network. Which one this machine gets is ADR 0028's answer and
+# `CMakeLists.txt` decides it -- Metal on arm64 macOS, Vulkan on Linux.
+# Output:
+#   build/lunalux-codec-pyrowave.dylib   (macOS)
+#   build/lunalux-codec-pyrowave.so      (Linux)
 set -eu
 
 cd "$(dirname "$0")/.."
 
-if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
-    echo "error: this plugin builds for arm64 macOS only." >&2
-    echo "       PyroWave's Metal port needs the Apple7 GPU family." >&2
+case "$(uname -s)" in
+Darwin)
+    if [ "$(uname -m)" != "arm64" ]; then
+        echo "error: the Metal backend builds for arm64 macOS only." >&2
+        echo "       PyroWave's Metal port needs the Apple7 GPU family." >&2
+        exit 1
+    fi
+    PLUGIN="build/lunalux-codec-pyrowave.dylib"
+    BACKEND="Metal"
+    ;;
+Linux)
+    PLUGIN="build/lunalux-codec-pyrowave.so"
+    BACKEND="Vulkan"
+    ;;
+*)
+    echo "error: no PyroWave backend for $(uname -s)." >&2
+    echo "       This plugin builds on macOS (Metal) and Linux (Vulkan); see ADR 0028." >&2
     exit 1
-fi
+    ;;
+esac
 
 command -v cmake >/dev/null 2>&1 || {
-    echo "error: cmake is not on PATH (brew install cmake)" >&2
+    echo "error: cmake is not on PATH" >&2
     exit 1
 }
 
+echo "backend: $BACKEND"
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "$@"
 cmake --build build
-
-DYLIB="build/lunalux-codec-pyrowave.dylib"
 
 # **One symbol.** Ruling 2 (`codec-plugin.md`): `lunalux_codec_v1` carries
 # the function pointers, so a host calls `dlsym` exactly once and everything
@@ -35,12 +52,24 @@ DYLIB="build/lunalux-codec-pyrowave.dylib"
 # claim: anything else exported -- a stray PyroWave symbol, an internal that
 # lost its hidden visibility -- is a name a host can collide with, and it
 # fails the build rather than shipping.
+#
+# The two platforms are asked the same question in their own dialect. On
+# Darwin, `nm -gU` lists the external defined symbols and hidden visibility
+# alone keeps the list to one. On Linux the question is asked of the dynamic
+# symbol table, and the answer is one only because `src/exports.map` is a
+# version script: a shared object otherwise carries the linker's own names
+# (`_init`, `_end`, `__bss_start`) and whatever vague-linkage C++ symbols the
+# vendored static archives contributed.
 EXPECTED="lunalux_codec_describe_v1"
 
-ACTUAL="$(nm -gU "$DYLIB" | awk '{print $3}' | sed 's/^_//' | sort)"
+if [ "$(uname -s)" = "Darwin" ]; then
+    ACTUAL="$(nm -gU "$PLUGIN" | awk '{print $3}' | sed 's/^_//' | sort)"
+else
+    ACTUAL="$(nm -D --defined-only "$PLUGIN" | awk '{print $3}' | sort)"
+fi
 
 if [ "$ACTUAL" != "$EXPECTED" ]; then
-    echo "error: the dylib must export exactly one symbol, and does not." >&2
+    echo "error: the plugin must export exactly one symbol, and does not." >&2
     echo "--- expected ---" >&2; echo "$EXPECTED" >&2
     echo "--- actual ---" >&2;   echo "$ACTUAL" >&2
     exit 1
@@ -78,5 +107,5 @@ fi
 ctest --test-dir build --output-on-failure
 
 echo
-echo "built: $DYLIB"
+echo "built: $PLUGIN  ($BACKEND backend)"
 echo "try it: scripts/acceptance.sh"

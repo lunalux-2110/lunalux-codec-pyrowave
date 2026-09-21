@@ -1,0 +1,9 @@
+# lunalux-codec-pyrowave known answer -- PyroWave (Metal)
+# 640x360 4:4:4 10-bit, 4.000 bpp ceiling, 1200-byte packet request,
+# the probe's built-in picture, PYROWAVE_PRECISION at its default.
+# `hash` is FNV-1a over the three decoded planes. One file per
+# backend (ADR 0028): the two agree on the picture to within the
+# quality floor and not on the byte.
+packets 116
+bytes 114952
+hash a6ee790ddfd9b62e

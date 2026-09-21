@@ -1,0 +1,153 @@
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -414,6 +414,11 @@
+ 	PYROWAVE_CPU_BUFFER_FORMAT_NV12 = 0, // 2 planes. Y packed in 8bpp, then CbCr packed in 16bpp. Only supported for encoding.
+ 	PYROWAVE_CPU_BUFFER_FORMAT_YUV420P = 1, // 3 planes. Y, Cb, Cr packed into separate planes. Native format for pyrowave.
+ 	PYROWAVE_CPU_BUFFER_FORMAT_YUV444P = 2, // 3 planes. Y, Cb, Cr packed into separate planes. Native format for pyrowave.
++	// The same two layouts with 16-bit samples per component, little endian,
++	// normalized over the full 16-bit range. A 10-bit source must therefore be
++	// scaled to 16 bits by the caller, not merely right-justified.
++	PYROWAVE_CPU_BUFFER_FORMAT_YUV420P16 = 3,
++	PYROWAVE_CPU_BUFFER_FORMAT_YUV444P16 = 4,
+ 	PYROWAVE_CPU_BUFFER_FORMAT_INT_MAX = 0x7fffffff
+ } pyrowave_cpu_buffer_format;
+ 
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -27,6 +27,32 @@
+ };
+ 
+ static NullLogger null_logger;
++
++// LunaLux (C-10): the CPU buffer helper hardwired 8-bit samples while the
++// bitstream itself is depth-agnostic ("There is no distinction for 8-bit and
++// 10-bit. The decoding process is defined in floating-point."). These three
++// predicates are the whole of what the two P16 layouts add: which chroma
++// structure a format means, whether its samples are 16-bit, and how many
++// bytes one texel of a given plane occupies. NV12's interleaved chroma plane
++// is still two bytes of R8G8 and is not a 16-bit sample format.
++static bool pyrowave_cpu_format_is_444(pyrowave_cpu_buffer_format format)
++{
++	return format == PYROWAVE_CPU_BUFFER_FORMAT_YUV444P ||
++	       format == PYROWAVE_CPU_BUFFER_FORMAT_YUV444P16;
++}
++
++static bool pyrowave_cpu_format_is_16bit(pyrowave_cpu_buffer_format format)
++{
++	return format == PYROWAVE_CPU_BUFFER_FORMAT_YUV420P16 ||
++	       format == PYROWAVE_CPU_BUFFER_FORMAT_YUV444P16;
++}
++
++static unsigned pyrowave_cpu_texel_size(pyrowave_cpu_buffer_format format, int num_planes, int plane)
++{
++	if (num_planes == 2 && plane == 1)
++		return 2;
++	return pyrowave_cpu_format_is_16bit(format) ? 2 : 1;
++}
+ 
+ extern "C" {
+ void pyrowave_get_api_version(uint32_t *major, uint32_t *minor, uint32_t *patch)
+@@ -1083,6 +1109,8 @@
+ {
+ 	Util::set_thread_logging_interface(&null_logger);
+ 	int num_planes = buffers->format == PYROWAVE_CPU_BUFFER_FORMAT_NV12 ? 2 : 3;
++	const bool cpu_444 = pyrowave_cpu_format_is_444(buffers->format);
++	const bool cpu_16bit = pyrowave_cpu_format_is_16bit(buffers->format);
+ 	auto *device = encoder->device;
+ 	ImageHandle images[3];
+ 
+@@ -1090,9 +1118,9 @@
+ 	if (buffers->width != encoder->width || buffers->height != encoder->height)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 
+-	if (encoder->chroma == ChromaSubsampling::Chroma420 && buffers->format == PYROWAVE_CPU_BUFFER_FORMAT_YUV444P)
++	if (encoder->chroma == ChromaSubsampling::Chroma420 && cpu_444)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+-	if (encoder->chroma == ChromaSubsampling::Chroma444 && buffers->format != PYROWAVE_CPU_BUFFER_FORMAT_YUV444P)
++	if (encoder->chroma == ChromaSubsampling::Chroma444 && !cpu_444)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 
+ 	for (int plane = 0; plane < num_planes; plane++)
+@@ -1106,7 +1134,7 @@
+ 			plane_height /= 2;
+ 		}
+ 
+-		const size_t plane_bpp = num_planes == 2 && plane == 1 ? 2 : 1;
++		const size_t plane_bpp = pyrowave_cpu_texel_size(buffers->format, num_planes, plane);
+ 
+ 		if (buffers->row_stride_in_bytes[plane] < plane_width * plane_bpp)
+ 			return PYROWAVE_ERROR_INVALID_ARGUMENT;
+@@ -1116,7 +1144,7 @@
+ 
+ 	for (int plane = 0; plane < num_planes; plane++)
+ 	{
+-		unsigned plane_bpp = num_planes == 2 && plane == 1 ? 2 : 1;
++		unsigned plane_bpp = pyrowave_cpu_texel_size(buffers->format, num_planes, plane);
+ 
+ 		const ImageInitialData initial = {
+ 			buffers->data[plane],
+@@ -1125,7 +1153,8 @@
+ 
+ 		auto info = ImageCreateInfo::immutable_2d_image(
+ 			buffers->width, buffers->height,
+-			plane_bpp == 2 ? VK_FORMAT_R8G8_UNORM : VK_FORMAT_R8_UNORM);
++			num_planes == 2 && plane == 1 ? VK_FORMAT_R8G8_UNORM :
++			cpu_16bit ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8_UNORM);
+ 
+ 		if (plane != 0 && encoder->chroma == ChromaSubsampling::Chroma420)
+ 		{
+@@ -1473,9 +1502,13 @@
+ 	if (buffers->format == PYROWAVE_CPU_BUFFER_FORMAT_NV12)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 
+-	if (decoder->chroma == ChromaSubsampling::Chroma420 && buffers->format == PYROWAVE_CPU_BUFFER_FORMAT_YUV444P)
++	const bool cpu_444 = pyrowave_cpu_format_is_444(buffers->format);
++	const bool cpu_16bit = pyrowave_cpu_format_is_16bit(buffers->format);
++	const VkFormat plane_format = cpu_16bit ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8_UNORM;
++
++	if (decoder->chroma == ChromaSubsampling::Chroma420 && cpu_444)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+-	if (decoder->chroma == ChromaSubsampling::Chroma444 && buffers->format != PYROWAVE_CPU_BUFFER_FORMAT_YUV444P)
++	if (decoder->chroma == ChromaSubsampling::Chroma444 && !cpu_444)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 
+ 	for (int plane = 0; plane < 3; plane++)
+@@ -1489,7 +1522,7 @@
+ 			plane_height /= 2;
+ 		}
+ 
+-		const size_t plane_bpp = 1;
++		const size_t plane_bpp = cpu_16bit ? 2 : 1;
+ 
+ 		if (buffers->row_stride_in_bytes[plane] < plane_width * plane_bpp)
+ 			return PYROWAVE_ERROR_INVALID_ARGUMENT;
+@@ -1501,9 +1534,15 @@
+ 	{
+ 		auto &img = decoder->planes[plane];
+ 
++		// The cached plane images are keyed on nothing but existence, so a
++		// decoder handed a different sample width than last time has to drop
++		// them: the format is what carries the width.
++		if (img && img->get_format() != plane_format)
++			img.reset();
++
+ 		if (!img)
+ 		{
+-			auto info = ImageCreateInfo::immutable_2d_image(buffers->width, buffers->height, VK_FORMAT_R8_UNORM);
++			auto info = ImageCreateInfo::immutable_2d_image(buffers->width, buffers->height, plane_format);
+ 			info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+ 			if (decoder->fragment_path)
+ 			{
+@@ -1591,9 +1630,11 @@
+ 		bufinfo.domain = BufferDomain::CachedHost;
+ 		readback_buffers[plane] = device->create_buffer(bufinfo);
+ 
++		// bufferRowLength is counted in texels, not bytes, so a 16-bit plane's
++		// stride has to be divided by the texel size before it is handed over.
+ 		cmd->copy_image_to_buffer(*readback_buffers[plane], *decoder->planes[plane], 0, {},
+ 		                          {decoder->planes[plane]->get_width(), decoder->planes[plane]->get_height(), 1},
+-		                          buffers->row_stride_in_bytes[plane], 0,
++		                          unsigned(buffers->row_stride_in_bytes[plane] / (cpu_16bit ? 2 : 1)), 0,
+ 		                          {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
+ 	}
+ 

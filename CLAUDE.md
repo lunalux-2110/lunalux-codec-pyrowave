@@ -28,6 +28,18 @@ its own repo because that is what ADR 0015 says a codec is.
 - Done = acceptance criteria demonstrated + `scripts/build.sh` green from a
   clean clone + all work committed.
 
+## Two backends, one ABI
+Since C-10 this repo builds **PyroWave's Metal port on arm64 macOS and
+PyroWave's own Vulkan implementation on Linux** (ADR 0028), behind the same
+`describe_v1`. `src/backend.h` is where that line is drawn and why; the
+platform-independent half is everything in `src/` above it, and `src/metal/`
+and `src/vulkan/` are the halves that touch a GPU. A change that belongs in
+one of them and lands in the shared half will silently break the other
+platform, and the only thing that catches it is building both:
+`scripts/build.sh` here, `scripts/linux-build.sh` for the other one. **Mac is
+the target** -- a Mac regression is the one unacceptable outcome, so if you
+touch anything under `src/`, run the Mac build before you commit, not after.
+
 ## Orientation
 - **The reference implementation is `../lunalux-engine/spikes/c01/`** —
   `bench/pwbench.m` in particular, which is where the IOSurface shape, the
@@ -38,7 +50,12 @@ its own repo because that is what ADR 0015 says a codec is.
   its 2026-09-14 amendment, **ADR 0026** (2110-22 carriage, 4:4:4 never
   4:2:0, oversized blocks are the payload's problem), **ADR 0025** (a frame
   may live on the GPU, which is why the IOSurface path exists).
-- `vendor/VENDORING.md` before touching anything under `vendor/`.
+- `vendor/VENDORING.md` before touching anything under `vendor/`. Both trees
+  are vendored, both are patched, and one of the Vulkan patches touches a
+  shader whose compiled form is committed -- read the "shader that has a
+  build step behind it" section before assuming a patch reaches the build.
+- `research/` carries what each measurement brief found: C-09 on the macOS
+  Vulkan question, C-10 on the Linux backend's real numbers.
 
 ## Three things that are not obvious
 - **`encode_begin` does all the work and `encode_take` is a memcpy.** That
