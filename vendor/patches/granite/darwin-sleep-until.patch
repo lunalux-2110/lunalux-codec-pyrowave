@@ -1,0 +1,41 @@
+diff --git a/util/timer.cpp b/util/timer.cpp
+index a1408352..74a2bde4 100644
+--- a/util/timer.cpp
++++ b/util/timer.cpp
+@@ -138,6 +138,28 @@ void sleep_until_nsecs(int64_t timepoint)
+ 		_mm_pause();
+ #endif
+ 	}
++#else
++#ifdef __APPLE__
++	// Darwin has no clock_nanosleep, so there is no absolute-deadline
++	// sleep to ask for. get_current_time_nsecs() above reads
++	// CLOCK_MONOTONIC, which Darwin does have, so the deadline is
++	// expressed in a clock we can still read: convert it to a relative
++	// sleep and re-derive the remainder each time round, which is what
++	// makes an interrupted sleep resume toward the same instant instead
++	// of extending it.
++	for (;;)
++	{
++		int64_t remaining = timepoint - get_current_time_nsecs();
++		if (remaining <= 0)
++			break;
++		struct timespec ts = {};
++		ts.tv_sec = remaining / 1000000000ll;
++		ts.tv_nsec = remaining % 1000000000ll;
++		if (nanosleep(&ts, nullptr) == 0)
++			break;
++		if (errno != EINTR)
++			break;
++	}
+ #else
+ 	constexpr auto timebase = CLOCK_MONOTONIC;
+ 	struct timespec ts = {};
+@@ -147,6 +169,7 @@ void sleep_until_nsecs(int64_t timepoint)
+ 	int ret;
+ 	while ((ret = clock_nanosleep(timebase, TIMER_ABSTIME, &ts, nullptr)) == EINTR) {}
+ #endif
++#endif
+ }
+ 
+ void Timer::start()

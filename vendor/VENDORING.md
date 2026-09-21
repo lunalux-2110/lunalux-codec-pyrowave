@@ -83,6 +83,73 @@ calls behind `PYROWAVE_BITSTREAM_QUIET`, which this build defines; upstream's
 behaviour is unchanged when it is not defined. The host reads
 `LUNALUX_CODEC_ERR_CORRUPT_PACKET` instead, and can count it.
 
+## The Vulkan path (C-09, in progress)
+
+ADR 0028 makes upstream's **Vulkan** implementation the reference and
+keeps whichever of Vulkan-via-MoltenVK and the Metal port is faster as
+the macOS primary. C-09 measured that (`research/c09-vulkan-measurements.md`)
+and **the Metal port stays Mac-primary on the numbers** — so `vendor/pyrowave/`
+below is still the shipping tree and still the Metal port.
+
+**Nothing of the Vulkan implementation is vendored yet**, and that is a
+deliberate stopping point rather than an oversight. What the Vulkan path
+needs is a much larger vendor than the Metal one:
+
+| tree | revision | why |
+|---|---|---|
+| `pyrowave` (main, not `metal/`) | `d2997ac` — the same revision already pinned below | the codec |
+| `Granite` | `9d44761d` | `pyrowave` links `granite-vulkan` and `granite-math`; there is no smaller unit |
+| `Granite/third_party/volk` | `47cddf7e` | Vulkan entry-point loader |
+| `Granite/third_party/khronos/vulkan-headers` | `11d68983` | Apache-2.0 |
+
+`checkout_granite.sh` fetches exactly those two submodules and no more,
+which is what keeps this tractable — a full Granite checkout is 1.4 GB
+and most of it (SDL3, FSR2, the renderer) the codec never touches. Note
+that `PYROWAVE_DEVEL=ON` *does* want those trees and therefore does not
+configure on macOS; the library-only default is what builds and what a
+plugin would link.
+
+Shaders need no toolchain: `shaders/slangmosh.hpp` is committed upstream
+as pre-generated SPIR-V, so there is no `slangc` step to reproduce.
+
+### The two patches, already written
+
+`patches/granite/` carries them at the revisions above, and both are
+described at length in `research/c09-vulkan-measurements.md` §1.
+
+**`darwin-sleep-until.patch`** — Granite's `sleep_until_nsecs` calls
+`clock_nanosleep(TIMER_ABSTIME)`, which Darwin does not have. Re-derives
+the remaining interval and uses `nanosleep`, so an interrupted sleep
+still resumes toward the same instant. One function; it was the **only**
+compile error in the whole tree on macOS.
+
+**`moltenvk-subgroup-size.patch`** — the load-bearing one. Metal cannot
+require a SIMD width, so MoltenVK reports `requiredSubgroupSizeStages ==
+0`, and Granite's `supports_subgroup_size_log2` then refuses every
+subgroup size PyroWave asks for. The encoder will not create at all. The
+width *is* delivered — a full-subgroup compute dispatch on Apple silicon
+gets the reported `subgroupSize` of 32 — so the patch accepts the case
+where the requested range contains it.
+
+That is an assumption MoltenVK does not guarantee, which is why it is
+carried with a test rather than a hope: upstream's `pyrowave-c-test`
+(eight round-trip variants, the error-handling tests, a 100-iteration 4K
+stability run) **passes on MoltenVK with it and cannot start without
+it**. Any re-vendor must re-run that binary on a Mac, not just build it.
+If Apple ships a GPU whose compute SIMD width is not its reported
+`subgroupSize`, that test is what will say so.
+
+Neither patch has been offered upstream; the Darwin one is a plain
+portability fix and probably should be.
+
+### MoltenVK is a runtime dependency, not a vendored one
+
+It is `brew install molten-vk` (1.4.2, **Apache-2.0**) plus
+`vulkan-loader` and `vulkan-headers`. Apache-2.0 is permissive and fine
+beside this repo's MIT (ADR 0003) — it is a dependency, not a derivative
+— but `NOTICE` must name it before anything ships that links it, and it
+does not yet, because nothing here links it yet.
+
 ## Moving to a new revision
 
 `scripts/vendor-pyrowave.sh --rev <sha>` fetches, patches and replaces the
