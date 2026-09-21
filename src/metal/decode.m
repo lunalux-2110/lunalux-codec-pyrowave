@@ -104,8 +104,21 @@ void llp_backend_decoder_teardown(lunalux_codec_decoder dec)
 	dec->backend = NULL;
 }
 
-void llp_backend_zero_surfaces(const lunalux_codec_frame *frame)
+void llp_backend_encoder_teardown(lunalux_codec_encoder enc)
 {
+	/* Nothing to tear down on this platform. The encode side's backend half
+	 * exists for the Linux dma-buf import cache (ruling 10); an IOSurface is
+	 * wrapped by PyroWave itself and leaves nothing behind. */
+	(void)enc;
+}
+
+void llp_backend_zero_surfaces(lunalux_codec_decoder dec, const lunalux_codec_frame *frame)
+{
+	/* `dec` is the Vulkan backend's to use: it has no command buffer of its
+	 * own and reaches the zero fill through an empty decode. Metal writes the
+	 * bytes. */
+	(void)dec;
+
 	for (int i = 0; i < 3; i++)
 	{
 		IOSurfaceRef surface = (IOSurfaceRef)frame->surfaces[i];

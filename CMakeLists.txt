@@ -159,6 +159,8 @@ else()
 	set(LLP_BACKEND_SOURCES
 		src/vulkan/device.c
 		src/vulkan/decode.c
+		src/vulkan/encode.c
+		src/vulkan/dmabuf.c
 		src/vulkan/errors.c)
 	# granite-vulkan comes along as pyrowave's own PRIVATE dependency; naming
 	# it here too is what gets `volk` and the Vulkan headers onto the include
@@ -235,7 +237,19 @@ set_target_properties(lunalux-codec-pyrowave PROPERTIES
 # --- the dlopen harness ---------------------------------------------------
 # Deliberately links nothing of the plugin: it finds every entry point through
 # dlsym, which is the only way to prove a host can.
-add_executable(lunalux-codec-probe tools/probe.c)
+#
+# On Linux it also carries a GPU producer (`tools/dmabuf_producer.c`), because
+# ruling 10's frame kind cannot be exercised without something to produce one.
+# It compiles against the Vulkan headers already vendored under Granite and
+# links **no** Vulkan library: the loader is dlopened, so building the probe
+# still requires nothing of the machine beyond a C compiler.
+if(APPLE)
+	set(LLP_PROBE_SOURCES tools/probe.c)
+else()
+	set(LLP_PROBE_SOURCES tools/probe.c tools/dmabuf_producer.c)
+endif()
+
+add_executable(lunalux-codec-probe ${LLP_PROBE_SOURCES})
 target_include_directories(lunalux-codec-probe PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/tools)
 target_compile_options(lunalux-codec-probe PRIVATE
@@ -244,6 +258,8 @@ if(APPLE)
 	target_link_libraries(lunalux-codec-probe PRIVATE
 		${METAL_LIBRARY} ${IOSURFACE_LIBRARY} ${FOUNDATION_LIBRARY})
 else()
+	target_include_directories(lunalux-codec-probe PRIVATE
+		${PYROWAVE_DIR}/Granite/third_party/khronos/vulkan-headers/include)
 	target_link_libraries(lunalux-codec-probe PRIVATE m ${CMAKE_DL_LIBS})
 endif()
 if(APPLE)
@@ -281,11 +297,17 @@ set(PLUGIN_PATH $<TARGET_FILE:lunalux-codec-pyrowave>)
 # comes out 114960 bytes through Vulkan against 114952 through Metal. A
 # single file would either have to be loosened until it caught nothing, or
 # would fail on whichever platform did not generate it.
+# Since C-11 both platforms have a GPU-resident frame kind, so `gpu` is the
+# primary path on both -- an IOSurface on one, a dma-buf on the other. A
+# machine whose driver cannot import a dma-buf has `describe` say so and the
+# probe stops with that sentence rather than a Vulkan error, which is the
+# refusal ADR 0029 section 5 asks for; the host-planes runs below cover it
+# either way.
 if(APPLE)
 	set(LLP_PRIMARY_PATH gpu)
 	set(LLP_GOLDEN ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden-metal.txt)
 else()
-	set(LLP_PRIMARY_PATH planes)
+	set(LLP_PRIMARY_PATH gpu)
 	set(LLP_GOLDEN ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden-vulkan.txt)
 endif()
 
@@ -312,6 +334,17 @@ add_test(NAME golden COMMAND lunalux-codec-probe --plugin ${PLUGIN_PATH} golden
 add_test(NAME chroma422-path
 	COMMAND lunalux-codec-probe --plugin ${PLUGIN_PATH} chroma422
 	        --width 1920 --height 1080 --depth 10)
+
+# Ruling 10's acquire fence, on the one platform that has the frame kind: a
+# frame handed over while the producer's queue is still writing it must encode
+# the picture the producer wrote. See `run_dmabuf_fence` for what this does
+# and deliberately does not assert.
+if(NOT APPLE)
+	add_test(NAME dmabuf-fence
+		COMMAND lunalux-codec-probe --plugin ${PLUGIN_PATH} dmabuf-fence
+		        --width 1920 --height 1080 --depth 10)
+	set_tests_properties(dmabuf-fence PROPERTIES TIMEOUT 45)
+endif()
 
 # ADR 0026's consequence, asserted: every byte `encode_take` returns is
 # bitstream or zero, so the same frame encodes to the same wire bytes. This

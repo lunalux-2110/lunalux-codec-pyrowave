@@ -21,26 +21,51 @@
  * for, and the defaults are tens of frames, not thousands (45 s cap).
  *
  * **It builds on both platforms** (C-10). Everything above is portable C;
- * the two things that were not are the clock and the zero-copy path. The
- * surface path is Darwin's and is compiled only there, because ruling 5 gave
- * `LUNALUX_CODEC_FRAME_IOSURFACE` the number 1 and left the next platform
- * the next number -- a Linux build of the plugin does not declare
- * CAP_SURFACE, so a probe that insisted on it would be testing for something
- * the ABI does not offer on that machine.
+ * the two things that were not are the clock and the zero-copy path. There
+ * are now two of the latter: an `IOSurfaceRef` on Darwin (ruling 5) and a
+ * dma-buf on Linux (ruling 10 / ADR 0029), and `--path gpu` means whichever
+ * one this build has.
+ *
+ * On Linux that costs the probe a Vulkan device of its own, in
+ * `tools/dmabuf_producer.c`, because somebody has to *produce* a GPU-resident
+ * frame before the plugin can be asked to consume one. The engine's real GPU
+ * producers arrive in their own brief (ADR 0029's consequences); this is the
+ * smallest honest stand-in, and it is deliberately a host -- it owns the
+ * buffers and the descriptors, and the plugin borrows them.
  */
 
 #if defined(__APPLE__)
 #define PROBE_HAVE_SURFACES 1
+#define PROBE_HAVE_IOSURFACE 1
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #include <mach/mach_time.h>
 #else
-#define PROBE_HAVE_SURFACES 0
+#define PROBE_HAVE_SURFACES 1
+#define PROBE_HAVE_DMABUF 1
 #include <time.h>
+#endif
+
+#ifndef PROBE_HAVE_DMABUF
+#define PROBE_HAVE_DMABUF 0
+#endif
+#ifndef PROBE_HAVE_IOSURFACE
+#define PROBE_HAVE_IOSURFACE 0
+#endif
+
+/* Which GPU-resident frame kind this build speaks. Ruling 5 on Darwin,
+ * ruling 10 on Linux; never both. */
+#if PROBE_HAVE_IOSURFACE
+#define LLP_PROBE_SURFACE_KIND LUNALUX_CODEC_FRAME_IOSURFACE
+#define LLP_PROBE_SURFACE_NAME "IOSurface"
+#elif PROBE_HAVE_DMABUF
+#define LLP_PROBE_SURFACE_KIND LUNALUX_CODEC_FRAME_DMABUF
+#define LLP_PROBE_SURFACE_NAME "dma-buf"
 #endif
 
 #include <dlfcn.h>
 #include <math.h>
+#include <unistd.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -48,6 +73,10 @@
 #include <string.h>
 
 #include "lunalux_codec.h"
+
+#if PROBE_HAVE_DMABUF
+#include "dmabuf_producer.h"
+#endif
 
 /* ------------------------------------------------------------ the symbols */
 
@@ -148,7 +177,7 @@ static bool api_open(api *out, const char *path)
 /* A monotonic nanosecond count. `mach_absolute_time` is in timebase ticks
  * that have to be scaled; `CLOCK_MONOTONIC` is already nanoseconds. Both are
  * read through `now_ns` so nothing below has to know which. */
-#if PROBE_HAVE_SURFACES
+#if PROBE_HAVE_IOSURFACE
 
 static double g_ns_per_tick;
 
@@ -361,9 +390,10 @@ static bool picture_make(picture *pic, int width, int height, bool is444, int de
 
 /* ----------------------------------------------------------- IOSurface --
  *
- * Darwin only, and the plugin says so: a build whose `describe` does not
- * carry CAP_SURFACE has no frame kind these would fill. */
-#if PROBE_HAVE_SURFACES
+ * Darwin's currency for a GPU-resident plane (ruling 5). Linux's is a
+ * dma-buf and lives in `tools/dmabuf_producer.c`; the two are never both
+ * compiled. */
+#if PROBE_HAVE_IOSURFACE
 
 static IOSurfaceRef make_plane_surface(int width, int height, int bytes_per_sample)
 {
@@ -403,7 +433,7 @@ static void surface_read(IOSurfaceRef s, uint8_t *dst, size_t dst_stride, int he
 	IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
 }
 
-#endif /* PROBE_HAVE_SURFACES */
+#endif /* PROBE_HAVE_IOSURFACE */
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -584,18 +614,27 @@ static bool validate_describe(const lunalux_codec_v1 *d)
 	if (!d->plugin_version || !*d->plugin_version) { fail("plugin_version is empty"); ok = false; }
 
 	/* Encode, decode and host planes are the floor on every platform. The
-	 * zero-copy surface path is only owed where the ABI has a frame kind for
-	 * one (ruling 5), which today means Darwin; asking for it on Linux would
-	 * be asking the plugin to declare a capability the ABI cannot express
-	 * there. */
+	 * zero-copy path is owed where the ABI has a frame kind for one and the
+	 * build can honour it -- which on Darwin is always (ruling 5: an
+	 * IOSurface needs nothing of the driver) and on Linux is a property of
+	 * the machine (ruling 10 / ADR 0029 §5: the Vulkan import extensions have
+	 * to be there). So it is required on one and reported on the other, which
+	 * is exactly the difference between the two rulings. */
 	uint32_t want = LUNALUX_CODEC_CAP_ENCODE | LUNALUX_CODEC_CAP_DECODE |
 	                LUNALUX_CODEC_CAP_HOST_PLANES;
-#if PROBE_HAVE_SURFACES
+#if PROBE_HAVE_IOSURFACE
 	want |= LUNALUX_CODEC_CAP_SURFACE;
 #endif
 	if ((d->capabilities & want) != want)
 	{ fail("capabilities 0x%x is missing one of encode/decode/host-planes%s", d->capabilities,
 	       (want & LUNALUX_CODEC_CAP_SURFACE) ? "/iosurface" : ""); ok = false; }
+
+#if PROBE_HAVE_DMABUF
+	printf("  %-16s %s\n", "dma-buf frames",
+	       (d->capabilities & LUNALUX_CODEC_CAP_SURFACE)
+	           ? "advertised (kind 2)"
+	           : "not advertised on this machine -- host planes only");
+#endif
 
 	if (!(d->chroma_mask & LUNALUX_CODEC_CHROMA_444)) { fail("444 not declared"); ok = false; }
 	if (!(d->chroma_mask & LUNALUX_CODEC_CHROMA_420)) { fail("420 not declared"); ok = false; }
@@ -952,7 +991,7 @@ static int run_roundtrip(const api *a, const options *o)
 {
 	printf("roundtrip %dx%d %s %d-bit, %s path, %d frames\n",
 	       o->width, o->height, o->is444 ? "444" : "420", o->depth,
-	       o->use_surface ? "platform-surface" : "host-planes", o->frames);
+	       o->use_surface ? LLP_PROBE_SURFACE_NAME : "host-planes", o->frames);
 
 	picture pic;
 	if (!picture_make(&pic, o->width, o->height, o->is444, o->depth))
@@ -983,9 +1022,18 @@ static int run_roundtrip(const api *a, const options *o)
 	 * host-planes path takes its strides straight off the picture. */
 	const int w[3] = { pic.width, pic.chroma_width, pic.chroma_width };
 	const int h[3] = { pic.height, pic.chroma_height, pic.chroma_height };
-
+#endif
+#if PROBE_HAVE_IOSURFACE
 	IOSurfaceRef in_surface[3] = { NULL, NULL, NULL };
 	IOSurfaceRef out_surface[3] = { NULL, NULL, NULL };
+#endif
+#if PROBE_HAVE_DMABUF
+	dmabuf_producer *producer = NULL;
+	dmabuf_frame *in_dmabuf = NULL;
+	dmabuf_frame *out_dmabuf = NULL;
+	lunalux_codec_dmabuf_plane in_desc[3];
+	lunalux_codec_dmabuf_plane out_desc[3];
+	char dmabuf_why[512] = { 0 };
 #endif
 	/* The frame says what it is (ruling 1 for the chroma; the extent and
 	 * depth so the plugin can check rather than assume). Both directions
@@ -1000,10 +1048,22 @@ static int run_roundtrip(const api *a, const options *o)
 	if (o->use_surface)
 	{
 #if PROBE_HAVE_SURFACES
-		in_frame.kind = LUNALUX_CODEC_FRAME_IOSURFACE;
+		if (!(a->v.capabilities & LUNALUX_CODEC_CAP_SURFACE))
+		{
+			/* On Linux this is the honest outcome on a driver without the
+			 * import extensions: `describe` said so (ADR 0029 §5) and the
+			 * host believes it rather than trying anyway. */
+			fail("--path gpu asks for a GPU-resident frame and this plugin does not "
+			     "advertise CAP_SURFACE on this machine. Use --path planes.");
+			goto cleanup;
+		}
+
+		in_frame.kind = LLP_PROBE_SURFACE_KIND;
 		in_frame.plane_count = 0;
-		out_frame.kind = LUNALUX_CODEC_FRAME_IOSURFACE;
+		out_frame.kind = LLP_PROBE_SURFACE_KIND;
 		out_frame.plane_count = 0;
+#endif
+#if PROBE_HAVE_IOSURFACE
 		for (int i = 0; i < 3; i++)
 		{
 			in_surface[i] = make_plane_surface(w[i], h[i], pic.bytes_per_sample);
@@ -1014,9 +1074,40 @@ static int run_roundtrip(const api *a, const options *o)
 			in_frame.surfaces[i] = in_surface[i];
 			out_frame.surfaces[i] = out_surface[i];
 		}
+#elif PROBE_HAVE_DMABUF
+		producer = dmabuf_producer_create(dmabuf_why, sizeof(dmabuf_why));
+		if (!producer)
+		{ fail("no dma-buf producer: %s", dmabuf_why); goto cleanup; }
+
+		in_dmabuf = dmabuf_frame_create(producer, w, h, pic.bytes_per_sample,
+		                                dmabuf_why, sizeof(dmabuf_why));
+		out_dmabuf = dmabuf_frame_create(producer, w, h, pic.bytes_per_sample,
+		                                 dmabuf_why, sizeof(dmabuf_why));
+		if (!in_dmabuf || !out_dmabuf)
+		{ fail("could not allocate a GPU-resident frame: %s", dmabuf_why); goto cleanup; }
+
+		/* Once, here, and never again: what is being timed below is a frame
+		 * that is already on the device when the encoder is handed it. */
+		if (!dmabuf_frame_upload(in_dmabuf, pic.plane, pic.stride,
+		                         dmabuf_why, sizeof(dmabuf_why)))
+		{ fail("could not fill the GPU-resident frame: %s", dmabuf_why); goto cleanup; }
+
+		dmabuf_frame_planes(in_dmabuf, in_desc);
+		dmabuf_frame_planes(out_dmabuf, out_desc);
+		for (int i = 0; i < 3; i++)
+		{
+			in_frame.surfaces[i] = &in_desc[i];
+			out_frame.surfaces[i] = &out_desc[i];
+		}
+
+		printf("  dma-buf         modifier 0x%016llx, pitch %llu/%llu/%llu bytes\n",
+		       (unsigned long long)dmabuf_frame_modifier(in_dmabuf),
+		       (unsigned long long)in_desc[0].pitch,
+		       (unsigned long long)in_desc[1].pitch,
+		       (unsigned long long)in_desc[2].pitch);
 #else
-		fail("--path gpu asks for a platform surface, and this platform's ABI has no "
-		     "frame kind for one (ruling 5). Use --path planes.");
+		fail("--path gpu asks for a GPU-resident frame, and this platform's ABI has no "
+		     "frame kind for one. Use --path planes.");
 		goto cleanup;
 #endif
 	}
@@ -1059,11 +1150,18 @@ static int run_roundtrip(const api *a, const options *o)
 	}
 
 measure_done:
-#if PROBE_HAVE_SURFACES
+#if PROBE_HAVE_IOSURFACE
 	if (o->use_surface)
 		for (int i = 0; i < 3; i++)
 			if (out_surface[i])
 				surface_read(out_surface[i], out_planes.plane[i], out_planes.stride[i], h[i]);
+#elif PROBE_HAVE_DMABUF
+	/* The decoded frame came back in the host's own GPU buffer, so checking
+	 * the picture means fetching it -- outside the timing, like the upload. */
+	if (o->use_surface && out_dmabuf &&
+	    !dmabuf_frame_readback(out_dmabuf, out_planes.plane, out_planes.stride,
+	                           dmabuf_why, sizeof(dmabuf_why)))
+		fail("could not read the decoded GPU-resident frame back: %s", dmabuf_why);
 #endif
 
 	quality q;
@@ -1102,12 +1200,16 @@ measure_done:
 
 cleanup:
 	plane_set_free(&out_planes);
-#if PROBE_HAVE_SURFACES
+#if PROBE_HAVE_IOSURFACE
 	for (int i = 0; i < 3; i++)
 	{
 		if (in_surface[i]) CFRelease(in_surface[i]);
 		if (out_surface[i]) CFRelease(out_surface[i]);
 	}
+#elif PROBE_HAVE_DMABUF
+	dmabuf_frame_destroy(in_dmabuf);
+	dmabuf_frame_destroy(out_dmabuf);
+	dmabuf_producer_destroy(producer);
 #endif
 	a->v.decoder_destroy(dec);
 	a->v.encoder_destroy(enc);
@@ -1378,6 +1480,205 @@ done:
 	return rc;
 }
 
+/* ------------------------------------------------- the acquire fence ----
+ *
+ * ADR 0029's consequences asked C-11 to rule whether synchronous submission
+ * is enough for a GPU-resident frame or whether the frame kind needs an
+ * explicit acquire fence. This is the evidence behind the answer.
+ *
+ * Vulkan does not wait on a dma-buf's implicit fence: a producer that hands
+ * over a buffer its queue is still writing hands over whatever is in memory
+ * at the moment the encoder samples it, with no error and no diagnostic --
+ * the wrong-pixels-silently outcome ruling 1 exists to prevent. So the
+ * descriptor carries `acquire_fence_fd`, and this is where the plugin is
+ * shown to honour it: the producer leaves one picture in the buffer, submits
+ * a second upload of a *different* picture without waiting for it, exports a
+ * `sync_file`, and hands the frame over with the fence. The encode has to
+ * produce the second picture's bitstream.
+ *
+ * **What this does and does not assert.** It asserts the wait happens and the
+ * right pixels are encoded. It does not assert that omitting the fence
+ * *breaks* -- that is a race, and a test that depends on losing one passes
+ * for the wrong reason on a fast day.
+ */
+#if PROBE_HAVE_DMABUF
+
+/* The same picture with every sample inverted: something an encoder cannot
+ * confuse with the real one, at the same geometry. */
+static bool picture_invert(picture *dst, const picture *src)
+{
+	if (!picture_make(dst, src->width, src->height,
+	                  src->chroma_width == src->width, src->max_code > 255 ? 10 : 8))
+		return false;
+
+	const int w[3] = { src->width, src->chroma_width, src->chroma_width };
+	const int h[3] = { src->height, src->chroma_height, src->chroma_height };
+	for (int p = 0; p < 3; p++)
+		for (int y = 0; y < h[p]; y++)
+		{
+			const uint8_t *in = src->plane[p] + (size_t)y * src->stride[p];
+			uint8_t *out = dst->plane[p] + (size_t)y * dst->stride[p];
+			for (int x = 0; x < w[p]; x++)
+				store(out, x,
+				      (uint32_t)src->max_code - load_code(in, x, src->bytes_per_sample),
+				      dst->bytes_per_sample);
+		}
+	return true;
+}
+
+/* Encode one frame, on a **fresh encoder**, and hash every packet byte.
+ *
+ * Fresh because PyroWave's bitstream carries a frame sequence counter, so the
+ * same picture encoded twice on one instance is legitimately not the same
+ * bytes -- `run_determinism` builds a new encoder per run for exactly this
+ * reason. Comparing wire hashes across encodes without doing the same
+ * compares frame numbers and calls it a corrupt picture, which is the wrong
+ * answer arrived at convincingly. */
+static bool encode_hash(const api *a, const lunalux_codec_config *config,
+                        const lunalux_codec_frame *frame, uint64_t *hash, int *packets_out)
+{
+	lunalux_codec_encoder enc = a->v.encoder_create(config);
+	if (!enc)
+	{
+		fail("encoder_create: %s", a->v.create_error());
+		return false;
+	}
+
+	bool ok = false;
+	packets pk = { 0 };
+	const int32_t count = a->v.encode_begin(enc, frame);
+	if (count < 0)
+		fail("encode_begin returned %d: %s", count, a->v.encoder_last_error(enc));
+	else if (packets_take(a, enc, count, 1200, &pk))
+	{
+		*hash = fnv1a(1469598103934665603ULL, pk.data, pk.total);
+		*packets_out = pk.count;
+		ok = true;
+	}
+
+	packets_free(&pk);
+	a->v.encoder_destroy(enc);
+	return ok;
+}
+
+static int run_dmabuf_fence(const api *a, const options *o)
+{
+	printf("dma-buf acquire fence %dx%d %d-bit 444\n", o->width, o->height, o->depth);
+
+	if (!(a->v.capabilities & LUNALUX_CODEC_CAP_SURFACE))
+	{
+		fail("this plugin does not advertise CAP_SURFACE on this machine, so there is "
+		     "no dma-buf frame to hand it");
+		return 1;
+	}
+
+	picture truth, decoy;
+	if (!picture_make(&truth, o->width, o->height, true, o->depth))
+	{ fail("out of memory"); return 1; }
+	if (!picture_invert(&decoy, &truth))
+	{ fail("out of memory"); picture_free(&truth); return 1; }
+
+	lunalux_codec_config config = {
+		.width = (uint32_t)o->width, .height = (uint32_t)o->height,
+		.chroma = LUNALUX_CODEC_CHROMA_444,
+		.depth = depth_bit(o->depth),
+		.bpp_x1000 = o->bpp_x1000,
+		.frame_rate_num = 60, .frame_rate_den = 1,
+		.packet_boundary = 1200,
+	};
+
+	int rc = 1;
+	char why[512] = { 0 };
+	dmabuf_producer *producer = NULL;
+	dmabuf_frame *gpu = NULL;
+	int fence_fd = -1;
+	uint64_t want = 0, decoy_hash = 0, got = 0;
+	int want_packets = 0, decoy_packets = 0, got_packets = 0;
+	lunalux_codec_dmabuf_plane desc[3];
+	lunalux_codec_frame frame = frame_of(&config, LUNALUX_CODEC_FRAME_DMABUF,
+	                                     LUNALUX_CODEC_CHROMA_444);
+
+	const int w[3] = { truth.width, truth.chroma_width, truth.chroma_width };
+	const int h[3] = { truth.height, truth.chroma_height, truth.chroma_height };
+
+	producer = dmabuf_producer_create(why, sizeof(why));
+	if (!producer) { fail("no dma-buf producer: %s", why); goto done; }
+
+	gpu = dmabuf_frame_create(producer, w, h, truth.bytes_per_sample, why, sizeof(why));
+	if (!gpu) { fail("no GPU-resident frame: %s", why); goto done; }
+
+	dmabuf_frame_planes(gpu, desc);
+	for (int i = 0; i < 3; i++)
+		frame.surfaces[i] = &desc[i];
+
+	/* The answer this run has to reproduce, taken the settled way. */
+	if (!dmabuf_frame_upload(gpu, truth.plane, truth.stride, why, sizeof(why)))
+	{ fail("upload: %s", why); goto done; }
+	if (!encode_hash(a, &config, &frame, &want, &want_packets)) goto done;
+	printf("  ok    the true picture encodes to %d packets, wire %016llx\n",
+	       want_packets, (unsigned long long)want);
+
+	/* Now leave the wrong picture in the buffer, so a missed wait has
+	 * something obviously wrong to encode. */
+	if (!dmabuf_frame_upload(gpu, decoy.plane, decoy.stride, why, sizeof(why)))
+	{ fail("upload: %s", why); goto done; }
+	if (!encode_hash(a, &config, &frame, &decoy_hash, &decoy_packets)) goto done;
+	if (decoy_hash == want)
+	{
+		fail("the decoy picture encodes to the same bytes as the true one, so this "
+		     "test could not tell them apart");
+		goto done;
+	}
+	printf("  ok    the decoy picture encodes differently (%d packets, wire %016llx)\n",
+	       decoy_packets, (unsigned long long)decoy_hash);
+
+	/* And hand over a frame the producer has *not* finished writing. */
+	if (!dmabuf_frame_upload_async(gpu, truth.plane, truth.stride, &fence_fd,
+	                               why, sizeof(why)))
+	{ fail("async upload: %s", why); goto done; }
+
+	if (fence_fd < 0)
+	{
+		printf("  --    this device cannot export a sync_file; the fence field is "
+		       "untested here\n");
+		rc = 0;
+		goto done;
+	}
+
+	for (int i = 0; i < 3; i++)
+		desc[i].acquire_fence_fd = fence_fd;
+
+	if (!encode_hash(a, &config, &frame, &got, &got_packets)) goto done;
+
+	check(got == want, "an unfinished frame with an acquire fence encodes the picture "
+	                   "the producer wrote, not the one that was there before");
+	if (got != want)
+		fail("wire %016llx, expected %016llx%s", (unsigned long long)got,
+		     (unsigned long long)want,
+		     got == decoy_hash ? " -- which is the decoy: the fence was not waited on" : "");
+
+	/* The host owns the descriptor and closes it. The plugin duplicated what
+	 * it needed and closed nothing, which is exactly ADR 0029 section 4; had
+	 * it closed ours, this would be EBADF. */
+	check(close(fence_fd) == 0, "the host's own fence descriptor is still open "
+	                            "afterwards (the plugin borrowed it)");
+	fence_fd = -1;
+	rc = g_failures ? 1 : 0;
+
+done:
+	if (fence_fd >= 0)
+		close(fence_fd);
+	if (producer)
+		dmabuf_producer_wait_idle(producer);
+	dmabuf_frame_destroy(gpu);
+	dmabuf_producer_destroy(producer);
+	picture_free(&decoy);
+	picture_free(&truth);
+	return rc;
+}
+
+#endif /* PROBE_HAVE_DMABUF */
+
 /* ----------------------------------------------------- wire determinism */
 
 /* Encode the same frame twice and compare the packet bytes.
@@ -1642,12 +1943,15 @@ static void usage(void)
 		"  roundtrip    encode -> decode, error floor and timing\n"
 		"  loss         drop every Nth packet\n"
 		"  golden       compare this build's bitstream to a known answer\n"
+		"  dmabuf-fence Linux: an unfinished GPU frame plus its acquire fence\n"
 		"\n"
 		"options:\n"
 		"  --width N --height N --depth 8|10 --chroma 444|420\n"
 		"  --frames N          how many frames to time (default 30)\n"
-		"  --path gpu|planes   platform surface or host planes\n"
-		"                      (default: surfaces where the platform has them)\n"
+		"  --path gpu|planes   the platform's GPU-resident frame kind, or host\n"
+		"                      planes. gpu is an IOSurface on macOS and a\n"
+		"                      dma-buf on Linux; dmabuf and iosurface name\n"
+		"                      them explicitly. (default: the GPU-resident kind)\n"
 		"  --bpp N             rate ceiling in bits per pixel x1000 (default 6000)\n"
 		"  --max-error N       quality floor in codes (default 4 at 10-bit, 2 at 8)\n"
 		"  --max-encode-ms X   fail if median encode exceeds this\n"
@@ -1683,7 +1987,12 @@ int main(int argc, char **argv)
 		else if (!strcmp(arg, "--depth") && i + 1 < argc) o.depth = atoi(argv[++i]);
 		else if (!strcmp(arg, "--chroma") && i + 1 < argc) o.is444 = !strcmp(argv[++i], "444");
 		else if (!strcmp(arg, "--frames") && i + 1 < argc) o.frames = atoi(argv[++i]);
-		else if (!strcmp(arg, "--path") && i + 1 < argc) o.use_surface = !strcmp(argv[++i], "gpu");
+		else if (!strcmp(arg, "--path") && i + 1 < argc)
+		{
+			const char *path = argv[++i];
+			o.use_surface = !strcmp(path, "gpu") || !strcmp(path, "dmabuf") ||
+			                !strcmp(path, "iosurface");
+		}
 		else if (!strcmp(arg, "--bpp") && i + 1 < argc) o.bpp_x1000 = (uint32_t)atoi(argv[++i]);
 		else if (!strcmp(arg, "--max-error") && i + 1 < argc) o.max_error = (uint32_t)atoi(argv[++i]);
 		else if (!strcmp(arg, "--max-encode-ms") && i + 1 < argc) o.max_encode_ms = atof(argv[++i]);
@@ -1738,6 +2047,9 @@ int main(int argc, char **argv)
 	else if (!strcmp(command, "golden")) rc = run_golden(&a, &o);
 	else if (!strcmp(command, "determinism")) rc = run_determinism(&a, &o);
 	else if (!strcmp(command, "chroma422")) rc = run_chroma422(&a, &o);
+#if PROBE_HAVE_DMABUF
+	else if (!strcmp(command, "dmabuf-fence")) rc = run_dmabuf_fence(&a, &o);
+#endif
 	else { usage(); return 2; }
 
 	if (g_failures)

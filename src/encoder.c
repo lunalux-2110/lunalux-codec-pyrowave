@@ -9,47 +9,24 @@
  * then start pulling bytes.
  *
  * Both backends share this file whole. The only thing the encode side does
- * that is not portable is the zero-copy path: a platform surface is a
- * Darwin thing (ruling 5 gave `IOSURFACE` the number 1 and left the next
- * platform the next number), so the branch that takes one is compiled only
- * where `LLP_HAVE_SURFACES` says there is one. Everything else -- the
- * validation, the 4:2:2 crossing, the packet buffer, the two-call split --
- * is the same work on both.
+ * that is not portable is the zero-copy path, and since ruling 10 there are
+ * two of them: an `IOSurfaceRef` on Darwin (ruling 5) and a dma-buf on Linux
+ * (ADR 0029). What is shared is everything a host can get wrong about either
+ * -- the extent, the depth, and the refusal to cross chroma structures in a
+ * surface, which is the same refusal for the same reason on both platforms.
+ * What differs is the handful of lines that hand the planes over, and those
+ * are compiled one platform at a time: the Darwin one below, the Linux one
+ * in `src/vulkan/encode.c` behind `llp_backend_encode_dmabuf`.
+ *
+ * The instance struct lives in `src/internal.h` for that reason -- the
+ * backend half has to see it. It moved there in C-11 and nothing about it
+ * changed but the address.
  */
 
 #include <stdlib.h>
 #include <string.h>
 
 #include "internal.h"
-
-struct lunalux_codec_encoder_opaque
-{
-	lunalux_codec_config config;
-	/* The geometry PyroWave is configured for — `config.chroma`'s. */
-	llp_geometry geometry;
-	llp_device *device;
-	pyrowave_encoder pw;
-
-	/* Planar scratch for a frame whose chroma is not the codec's, and the
-	 * chroma it was allocated for. Only a 4:2:2 frame into a 4:4:4 codec
-	 * needs it (ruling 1), and only on the host-planes path, so a session
-	 * that never converts never allocates this. */
-	void *convert[3];
-	size_t convert_bytes[3];
-
-	size_t packet_boundary;
-	size_t target_bytes;
-
-	/* One frame's packets live here between begin and take. */
-	void *bitstream;
-	size_t bitstream_capacity;
-	pyrowave_packet *packets;
-	size_t packets_capacity;
-	size_t packet_count;
-	bool have_frame;
-
-	char error[LLP_ERR_SIZE];
-};
 
 lunalux_codec_encoder llp_encoder_create(const lunalux_codec_config *config)
 {
@@ -131,7 +108,13 @@ void llp_encoder_destroy(lunalux_codec_encoder encoder)
 	if (!llp_handle_unregister(encoder, LLP_KIND_ENCODER))
 		return;
 
+	/* PyroWave first, and the order is load-bearing: upstream idles the GPU
+	 * in `pyrowave_encoder_destroy`, and the backend half may be holding
+	 * objects -- an imported image, an acquire semaphore -- that a pending
+	 * submission still references. Idle, then free. */
 	pyrowave_encoder_destroy(encoder->pw);
+	llp_backend_encoder_teardown(encoder);
+
 	llp_device_release(encoder->device);
 	for (int i = 0; i < 3; i++)
 		free(encoder->convert[i]);
@@ -225,7 +208,7 @@ static int32_t submit_frame(lunalux_codec_encoder enc, const lunalux_codec_frame
 	const bool converts = frame->chroma != enc->config.chroma;
 
 #if LLP_HAVE_SURFACES
-	if (frame->kind == LUNALUX_CODEC_FRAME_IOSURFACE)
+	if (frame->kind == LLP_SURFACE_FRAME_KIND)
 	{
 		/* The conversion is a pass over host memory, and a surface frame
 		 * exists precisely so that no such pass happens (ADR 0025). Doing it
@@ -245,6 +228,13 @@ static int32_t submit_frame(lunalux_codec_encoder enc, const lunalux_codec_frame
 			return LUNALUX_CODEC_ERR_UNSUPPORTED;
 		}
 
+#if LLP_HAVE_DMABUF
+		/* Ruling 10's currency: one dma-buf descriptor per plane, imported
+		 * into a `VkImage` PyroWave encodes straight out of. This is the
+		 * 55 ms/frame of host staging C-11 measured the host-planes path
+		 * paying at 4K (`research/c11-dmabuf.md` §1). */
+		return llp_backend_encode_dmabuf(enc, frame);
+#else
 		/* Zero staging: PyroWave wraps the surfaces as textures itself, and
 		 * the 10-bit patch picks R16Unorm off a 2-byte element size. This is
 		 * the 1.5 ms/frame C-01 measured the host-planes path paying. */
@@ -267,6 +257,7 @@ static int32_t submit_frame(lunalux_codec_encoder enc, const lunalux_codec_frame
 
 		r = pyrowave_encoder_encode_gpu_synchronous(enc->pw, &input, &rc);
 		return llp_from_pyrowave(enc->error, "encode (IOSurface)", r);
+#endif
 	}
 #endif
 

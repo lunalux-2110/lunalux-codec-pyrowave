@@ -209,8 +209,70 @@ int32_t llp_backend_decode(lunalux_codec_decoder dec, const lunalux_codec_frame 
 void llp_backend_decoder_teardown(lunalux_codec_decoder dec);
 
 #if LLP_HAVE_SURFACES
-/* The documented zero fill, into platform surfaces rather than host planes. */
-void llp_backend_zero_surfaces(const lunalux_codec_frame *frame);
+/* The documented zero fill, into platform surfaces rather than host planes.
+ *
+ * It takes the decoder because the two platforms reach it differently: Metal
+ * writes zeros into the IOSurfaces directly, and the Vulkan backend has no
+ * command buffer of its own to clear an imported image with, so it decodes an
+ * empty frame -- which is the same answer, since PyroWave treats every
+ * coefficient it did not receive as zero. */
+void llp_backend_zero_surfaces(lunalux_codec_decoder dec, const lunalux_codec_frame *frame);
+#endif
+
+/* --- the encoder instance ----------------------------------------------
+ *
+ * Here rather than in `src/encoder.c` for the same reason the decoder's
+ * struct is: since ruling 10 gave Linux a GPU-resident frame kind of its own,
+ * submitting one is genuinely two different programs, and the backend half
+ * has to be able to see the instance. Everything around it -- validation, the
+ * 4:2:2 crossing, the packet buffer, the two-call split -- is shared.
+ *
+ * `backend` is whatever that half needs (the Vulkan side keeps its dma-buf
+ * import cache there); the platform-independent half never looks inside it. */
+
+typedef struct llp_enc_backend llp_enc_backend;
+
+struct lunalux_codec_encoder_opaque
+{
+	lunalux_codec_config config;
+	/* The geometry PyroWave is configured for -- `config.chroma`'s. */
+	llp_geometry geometry;
+	llp_device *device;
+	pyrowave_encoder pw;
+
+	/* Planar scratch for a frame whose chroma is not the codec's, and the
+	 * chroma it was allocated for. Only a 4:2:2 frame into a 4:4:4 codec
+	 * needs it (ruling 1), and only on the host-planes path, so a session
+	 * that never converts never allocates this. */
+	void *convert[3];
+	size_t convert_bytes[3];
+
+	size_t packet_boundary;
+	size_t target_bytes;
+
+	/* One frame's packets live here between begin and take. */
+	void *bitstream;
+	size_t bitstream_capacity;
+	pyrowave_packet *packets;
+	size_t packets_capacity;
+	size_t packet_count;
+	bool have_frame;
+
+	llp_enc_backend *backend;
+
+	char error[LLP_ERR_SIZE];
+};
+
+/* Release whatever `enc->backend` holds. Must tolerate never having been
+ * used: an encoder that only ever saw host planes has no backend state. */
+void llp_backend_encoder_teardown(lunalux_codec_encoder enc);
+
+#if LLP_HAVE_DMABUF
+/* Encode one dma-buf frame (ruling 10). `src/encoder.c` has already checked
+ * the extent, the depth and that no chroma crossing is being asked for; what
+ * is left is importing the planes and handing them to PyroWave's GPU entry
+ * point. */
+int32_t llp_backend_encode_dmabuf(lunalux_codec_encoder enc, const lunalux_codec_frame *frame);
 #endif
 
 /* --- the instances (src/encoder.c, src/decoder.c) ----------------------
