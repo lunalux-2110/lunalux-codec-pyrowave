@@ -1,0 +1,41 @@
+diff --git a/vulkan/device.cpp b/vulkan/device.cpp
+index afc20ca5..681c7736 100644
+--- a/vulkan/device.cpp
++++ b/vulkan/device.cpp
+@@ -5861,6 +5861,36 @@ bool Device::supports_subgroup_size_log2(bool subgroup_full_group, uint8_t subgr
+ 		return false;
+ 	}
+ 
++	// LunaLux C-09: MoltenVK cannot *promise* a subgroup size, but it
++	// does deliver one.
++	//
++	// Metal has no API to require a SIMD width, so MoltenVK reports
++	// requiredSubgroupSizeStages == 0 and advertises a 4..32 range even
++	// though vk11_props.subgroupSize — the width a full threadgroup
++	// actually gets on Apple silicon — is 32. The check above therefore
++	// refuses every size PyroWave asks for, and PyroWave's encoder
++	// refuses the device. That is a safe default for an unknown
++	// implementation and wrong for this one.
++	//
++	// A full-subgroup compute dispatch whose requested range contains
++	// the device's natural width gets that width. Accepting that case is
++	// what lets the Vulkan codec path run on macOS at all. It is an
++	// assumption the implementation does not guarantee, so it is held by
++	// evidence rather than by faith: upstream's own conformance suite
++	// (pyrowave-c-test: eight round-trip variants, the error-handling
++	// tests and a 100-iteration 4K stability run) passes on MoltenVK
++	// with this and fails to start without it. If Apple ever ships a GPU
++	// whose compute SIMD width is not its reported subgroupSize, those
++	// tests are what will say so.
++	if (subgroup_full_group &&
++	    ext.vk13_features.computeFullSubgroups &&
++	    stage == VK_SHADER_STAGE_COMPUTE_BIT &&
++	    min_subgroups <= ext.vk11_props.subgroupSize &&
++	    max_subgroups >= ext.vk11_props.subgroupSize)
++	{
++		return true;
++	}
++
+ 	// We need requiredSubgroupSizeStages support here.
+ 	return (ext.vk13_props.requiredSubgroupSizeStages & stage) != 0;
+ }
