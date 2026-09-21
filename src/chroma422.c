@@ -12,9 +12,9 @@
  * DRAFT's chroma enum had no 4:2:2 value, so a host had no way to *name* a
  * 4:2:2 frame and therefore no way to ask for the conversion. Ruling 1 added
  * `LUNALUX_CODEC_CHROMA_422` and settled that `frame.chroma` means what the
- * bytes are, which is the enumerator this was waiting for. `src/encoder.m`
+ * bytes are, which is the enumerator this was waiting for. `src/encoder.c`
  * calls the upsample when a 4:2:2 frame feeds a 4:4:4 codec, and
- * `src/decoder.m` calls the downsample on the way back out.
+ * each backend's decode calls the downsample on the way back out.
  *
  * The planes are planar: Y at full width, Cb and Cr at half width and full
  * height, one sample per component per position (8-bit) or one full-range
