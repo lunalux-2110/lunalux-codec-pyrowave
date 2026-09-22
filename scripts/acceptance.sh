@@ -6,10 +6,10 @@
 # ADR 0028 ships two implementations behind one ABI -- Metal on arm64 macOS,
 # Vulkan on Linux -- and this script runs whichever one this machine builds.
 # Two things below are the platform's answer rather than a preference, and
-# both are marked where they appear: whether there is a zero-copy surface
-# path to exercise (ruling 5 gave `IOSURFACE` a number and left the next
-# platform the next one), and which known-answer file the golden test is
-# held to (a known answer is per build, and there are two builds).
+# both are marked where they appear: which zero-copy frame kind there is to
+# exercise (an IOSurface under ruling 5, a dma-buf under ruling 10), and which
+# known-answer file the golden test is held to (a known answer is per build,
+# and there are two builds).
 #
 # It builds the dylib, drops it in a temporary codec directory the way a host
 # would find it, and drives every acceptance criterion in the brief:
@@ -20,7 +20,10 @@
 #   3. Loss tolerance: every Nth packet dropped before decode, up to all of
 #      them. The output is the contracted fill, never a crash, never a stall.
 #   4. Every frame path this platform's ABI has is exercised, and each one is
-#      declared in describe.
+#      declared in describe. Since C-11 that is two on both platforms: host
+#      planes, and the platform's GPU-resident kind.
+#   9. On Linux, the 4K pair that C-11 exists for -- the same frame through a
+#      dma-buf and through host planes -- and the acquire fence.
 #   5. The ABI discipline: null refused, double destroy a no-op, wrong-size
 #      buffers failed by name.
 #   6. Exactly ONE symbol is exported from the dylib (ruling 2).
@@ -48,10 +51,10 @@ trap 'rm -rf "$CODEC_DIR"' EXIT INT TERM
 case "$(uname -s)" in
 Darwin) PLUGIN="$REPO/build/lunalux-codec-pyrowave.dylib"
         GOLDEN="$REPO/tests/golden-metal.txt"
-        HAVE_SURFACES=1 ;;
+        SURFACE="IOSurface" ;;
 Linux)  PLUGIN="$REPO/build/lunalux-codec-pyrowave.so"
         GOLDEN="$REPO/tests/golden-vulkan.txt"
-        HAVE_SURFACES=0 ;;
+        SURFACE="dma-buf" ;;
 *)      echo "error: no PyroWave backend for $(uname -s); see ADR 0028." >&2; exit 1 ;;
 esac
 PROBE="$REPO/build/lunalux-codec-probe"
@@ -112,42 +115,48 @@ run "ABI discipline" landmines
 # fanned one does better, and a thermally loaded one is a real failure, not a
 # benchmark quirk (P-06 applies to GPU work too).
 # The same run the ceiling judges, thrown away. See `prime`.
-if [ "$HAVE_SURFACES" = 1 ]; then
-    prime roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
-                    --frames 40 --path gpu
+prime roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
+                --frames 40 --path gpu
 
+if [ "$SURFACE" = "IOSurface" ]; then
     run "1080p 10-bit 4:4:4, IOSurface path" \
         roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
                   --frames 40 --path gpu --max-encode-ms 2.8
-
-    # The same picture through host planes. It must be pixel-identical and it
-    # is expected to be slower: the staging copy C-01 priced at ~1.5 ms/frame
-    # is exactly what ADR 0025 exists to let a GPU producer avoid.
-    run "1080p 10-bit 4:4:4, host-planes path" \
-        roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
-                  --frames 40 --path planes
 else
-    # **No encode-time ceiling on this platform, deliberately.** The ceiling
-    # above is C-01's measured band for the Metal port's zero-copy path plus
-    # the brief's margin. Linux has no surface frame kind (ruling 5), so every
-    # frame here crosses PCIe as a host buffer, and C-09 measured what that
-    # does to a stopwatch: 11.979 ms wall around 0.273 ms of GPU work at 4K.
-    # A wall-clock ceiling on a transfer-bound path would be a measurement of
-    # the bus. The honest per-stage numbers come out of
-    # LUNALUX_PYROWAVE_GPU_STATS -- see research/c10-linux-vulkan.md.
-    prime roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
-                    --frames 40 --path planes
-
-    run "1080p 10-bit 4:4:4, host-planes path" \
+    run "1080p 10-bit 4:4:4, dma-buf path" \
         roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
-                  --frames 40 --path planes
+                  --frames 40 --path gpu
+fi
 
-    # 4K, which ADR 0028 section 4 put in scope and which the A6000 has the
-    # headroom for. Twenty frames, not forty: the quality floor is proved on
-    # the first one and the rest is bus time.
-    run "2160p 10-bit 4:4:4, host-planes path" \
+# The same picture through host planes. It must be pixel-identical and it is
+# expected to be slower: the staging copy is exactly what ADR 0025 exists to
+# let a GPU producer avoid -- ~1.5 ms/frame on a Mac (C-01), and rather more
+# than that on a discrete GPU (C-11: 55 ms of a 61 ms 4K encode).
+run "1080p 10-bit 4:4:4, host-planes path" \
+    roundtrip --width 1920 --height 1080 --depth 10 --chroma 444 \
+              --frames 40 --path planes
+
+if [ "$SURFACE" = "dma-buf" ]; then
+    # **4K, both ways, and this pair is the whole point of C-11.** ADR 0028
+    # section 4 put 4K in scope; C-10 measured it at a 60.9 ms wall through
+    # host planes with 0.447 ms of GPU work inside. Twenty frames, not forty:
+    # the quality floor is proved on the first one.
+    #
+    # The ceiling is on the dma-buf run only, and it is deliberately loose.
+    # It is not policing milliseconds -- it is there so that the host-transfer
+    # wall coming back cannot pass unnoticed, and 8 ms is comfortably above
+    # the 4.1 ms measured and an order of magnitude below the wall.
+    run "2160p 10-bit 4:4:4, dma-buf path" \
+        roundtrip --width 3840 --height 2160 --depth 10 --chroma 444 \
+                  --frames 20 --path gpu --max-encode-ms 8
+
+    run "2160p 10-bit 4:4:4, host-planes path (the cost C-11 removed)" \
         roundtrip --width 3840 --height 2160 --depth 10 --chroma 444 \
                   --frames 20 --path planes
+
+    # Ruling 10's acquire fence: a frame handed over while the producer is
+    # still writing it encodes what the producer wrote.
+    run "dma-buf acquire fence" dmabuf-fence --width 1920 --height 1080 --depth 10
 fi
 
 run "8-bit 4:2:0" \

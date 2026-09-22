@@ -142,9 +142,9 @@ void llp_dec_write_zero_frame(lunalux_codec_decoder dec, const lunalux_codec_fra
 	llp_geometry_of(&dec->config, frame->chroma, &frame_geometry);
 
 #if LLP_HAVE_SURFACES
-	if (frame->kind == LUNALUX_CODEC_FRAME_IOSURFACE)
+	if (frame->kind == LLP_SURFACE_FRAME_KIND)
 	{
-		llp_backend_zero_surfaces(frame);
+		llp_backend_zero_surfaces(dec, frame);
 		return;
 	}
 #endif
@@ -174,8 +174,10 @@ int32_t llp_decode_finish(lunalux_codec_decoder decoder, lunalux_codec_frame *fr
 		return LUNALUX_CODEC_ERR_NULL_ARG;
 	}
 
+	/* Ruling 5 on Darwin, ruling 10 on Linux: one of the two, never both, and
+	 * `src/backend.h` is where the build says which. */
 	const bool to_surface = LLP_HAVE_SURFACES &&
-	                        frame_out->kind == LUNALUX_CODEC_FRAME_IOSURFACE;
+	                        frame_out->kind == LLP_SURFACE_FRAME_KIND;
 
 	if (!to_surface && frame_out->kind != LUNALUX_CODEC_FRAME_HOST_PLANES)
 	{

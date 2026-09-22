@@ -30,17 +30,33 @@
  * `LLP_HAVE_SURFACES` is the one that changes what a host may do, so it is
  * spelled as a fact about the platform rather than about the codec: ruling 5
  * gave `LUNALUX_CODEC_FRAME_IOSURFACE` the number 1 and said "the next
- * platform takes the next number". Linux has not taken one yet, so a Linux
- * build has no surface frame kind to accept and does not claim CAP_SURFACE.
- * A host reads that out of `describe` and hands over host planes; it does
- * not have to know why. Adding a Linux surface kind later is additive and is
- * the ABI's business, not this file's. */
+ * platform takes the next number", and **ruling 10 is Linux taking it** --
+ * `LUNALUX_CODEC_FRAME_DMABUF = 2`, per ADR 0029. Both platforms now have a
+ * GPU-resident frame kind, so both may claim CAP_SURFACE; what differs is
+ * which currency a plane is in.
+ *
+ * Three macros rather than one, because the shared half needs to ask three
+ * different questions and conflating them is how a Darwin branch ends up
+ * compiled on Linux:
+ *
+ *   LLP_HAVE_SURFACES     is there a GPU-resident frame kind at all?
+ *   LLP_SURFACE_FRAME_KIND which `frame.kind` value is it?
+ *   LLP_HAVE_IOSURFACE /
+ *   LLP_HAVE_DMABUF        which one, where the code genuinely differs.
+ *
+ * Whether a Linux build may actually honour kind 2 is a further question and
+ * is not settled here: the import extensions have to be present on the
+ * machine, which only a runtime probe can answer (ADR 0029 §5). See
+ * `llp_dmabuf_runtime_supported` and `src/describe.c`. */
 
 #if defined(__APPLE__)
 
 #include "pyrowave_metal.h"
 
 #define LLP_HAVE_SURFACES 1
+#define LLP_HAVE_IOSURFACE 1
+#define LLP_HAVE_DMABUF 0
+#define LLP_SURFACE_FRAME_KIND LUNALUX_CODEC_FRAME_IOSURFACE
 #define LLP_BACKEND_DISPLAY_NAME "PyroWave (Metal)"
 
 #else
@@ -49,8 +65,12 @@
  * unless the Vulkan headers came first. */
 #include <vulkan/vulkan.h>
 #include "pyrowave.h"
+#include "lunalux_codec_dmabuf.h"
 
-#define LLP_HAVE_SURFACES 0
+#define LLP_HAVE_SURFACES 1
+#define LLP_HAVE_IOSURFACE 0
+#define LLP_HAVE_DMABUF 1
+#define LLP_SURFACE_FRAME_KIND LUNALUX_CODEC_FRAME_DMABUF
 #define LLP_BACKEND_DISPLAY_NAME "PyroWave (Vulkan)"
 
 #endif

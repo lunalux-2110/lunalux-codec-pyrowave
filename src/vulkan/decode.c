@@ -4,15 +4,21 @@
  * is the shape this decoder produces, and that at least one packet arrived.
  * What is left is putting pixels in the host's planes.
  *
- * **There is no surface path here and that is not an omission.** Ruling 5
- * numbered `LUNALUX_CODEC_FRAME_IOSURFACE` 1 and left the next platform the
- * next number; Linux has not taken one, so `describe` does not claim
- * CAP_SURFACE (see `src/describe.c`) and `to_surface` can only ever be
- * false. A frame arriving here in host planes is the only frame there is.
+ * **There are two paths here since ruling 10.** A dma-buf `frame_out` is
+ * decoded straight into the host's own GPU buffer -- the write direction of
+ * ADR 0029, and the one that matters on a receive path at 4K -- and a
+ * host-planes `frame_out` goes through upstream's copy-back as before.
  *
- * So the decode goes through `pyrowave_decoder_decode_cpu_buffer_synchronous`,
- * which is upstream's own image-allocate, decode, copy-back. Two things
- * follow and both are worth knowing:
+ * The surface path differs from the encode side's in one way worth naming:
+ * the images are imported for **storage**, not sampling, because the decoder
+ * writes them, and they are acquired from `VK_QUEUE_FAMILY_IGNORED` because
+ * their previous contents are about to be overwritten in full. Both of those
+ * decisions live in `src/vulkan/dmabuf.c` behind `for_write`.
+ *
+ * The host-planes decode goes through
+ * `pyrowave_decoder_decode_cpu_buffer_synchronous`, which is upstream's own
+ * image-allocate, decode, copy-back. Two things follow and both are worth
+ * knowing:
  *
  *   - **The 16-bit layouts are ours.** Upstream's CPU buffer helper knew
  *     only 8-bit planes while the bitstream itself is depth-agnostic, so
@@ -33,21 +39,103 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "internal.h"
+#include "dmabuf.h"
 #include "vulkan_device.h"
+
+/* The decoder's backend half: the import cache, and nothing else. Upstream's
+ * CPU-buffer entry point owns the plane images of the host-planes path and
+ * frees them with the decoder. */
+struct llp_dec_backend
+{
+	llp_dmabuf_cache *cache;
+};
+
+/* Whether the release timeline is available. Set once, on the first decode
+ * that tries: a device that cannot make a timeline semaphore is not going to
+ * start. */
+static bool g_completion_unavailable;
 
 void llp_backend_decoder_teardown(lunalux_codec_decoder dec)
 {
-	/* Nothing to tear down: upstream's CPU-buffer entry point owns the plane
-	 * images and frees them with the decoder. The hook exists because the
-	 * Metal backend has a texture cache that does not. */
-	(void)dec;
+	if (!dec->backend)
+		return;
+
+	llp_dmabuf_cache_destroy(dec->backend->cache);
+	free(dec->backend);
+	dec->backend = NULL;
+}
+
+/* Decode into the host's own dma-buf planes. */
+static int32_t decode_to_dmabuf(lunalux_codec_decoder dec, const lunalux_codec_frame *frame_out)
+{
+	if (!dec->backend)
+	{
+		dec->backend = calloc(1, sizeof(*dec->backend));
+		if (!dec->backend)
+		{
+			llp_set_error(dec->error, "out of memory for the dma-buf import state");
+			return LUNALUX_CODEC_ERR_NO_MEMORY;
+		}
+	}
+
+	llp_dmabuf_binding binding;
+	const int32_t bound = llp_dmabuf_bind(dec->device, &dec->backend->cache, frame_out,
+	                                      &dec->geometry, true, &binding,
+	                                      dec->error, LLP_ERR_SIZE);
+	if (bound != LUNALUX_CODEC_OK)
+		return bound;
+
+	/* **The decode has to have happened when this returns.** The ABI says
+	 * `decode_finish` produces the frame, and unlike the encode path -- where
+	 * `compute_num_packets` waits before a single byte is taken -- nothing
+	 * downstream of a GPU decode waits for anything. A host that read its own
+	 * buffer straight after would be racing the decoder for the pixels it
+	 * asked for. So the decode gets a release timeline and this blocks on it. */
+	char armed_why[LLP_ERR_SIZE];
+	if (!g_completion_unavailable &&
+	    !llp_dmabuf_arm_completion(dec->device, &binding, armed_why, sizeof(armed_why)))
+		g_completion_unavailable = true;
+
+	pyrowave_clear_last_log_message();
+	const pyrowave_result r = pyrowave_decoder_decode_gpu_buffer(
+		dec->pw, &binding.acquire, &binding.release, &binding.buffers);
+
+	int32_t result = llp_from_pyrowave(dec->error, "decode (dma-buf)", r);
+
+	if (result == LUNALUX_CODEC_OK &&
+	    !llp_dmabuf_await_completion(&binding, dec->error, LLP_ERR_SIZE))
+		result = LUNALUX_CODEC_ERR_BACKEND;
+
+	pyrowave_sync_object fence = NULL;
+	llp_dmabuf_unbind(&binding, &fence);
+	/* Safe immediately: the wait above means nothing is still pending on it. */
+	if (fence)
+		pyrowave_sync_object_destroy(fence);
+
+	return result;
+}
+
+/* The documented zero fill, for a frame no packet arrived for.
+ *
+ * Metal writes zeros into the surfaces by hand. This backend cannot: it owns
+ * no command buffer and an imported image is device memory it may not map. So
+ * it decodes the empty decoder instead -- PyroWave treats every coefficient
+ * it did not receive as zero, so a decode with nothing pushed produces
+ * exactly the zero picture the ABI asks for, deterministically, and through
+ * the same code path as every other decode. */
+void llp_backend_zero_surfaces(lunalux_codec_decoder dec, const lunalux_codec_frame *frame)
+{
+	char saved[LLP_ERR_SIZE];
+	memcpy(saved, dec->error, sizeof(saved));
+	(void)decode_to_dmabuf(dec, frame);
+	memcpy(dec->error, saved, sizeof(saved));
 }
 
 int32_t llp_backend_decode(lunalux_codec_decoder dec, const lunalux_codec_frame *frame_out,
                            bool to_surface)
 {
-	(void)to_surface; /* always false: no surface kind exists on this platform */
+	if (to_surface)
+		return decode_to_dmabuf(dec, frame_out);
 
 	llp_geometry frame_geometry;
 	llp_geometry_of(&dec->config, frame_out->chroma, &frame_geometry);

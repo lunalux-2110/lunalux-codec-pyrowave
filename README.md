@@ -21,10 +21,10 @@ Intel and AMD Macs are out. x86-64 Linux with any Vulkan 1.3 driver is
 expected to work; what has been measured is an RTX A6000.
 
 A host sees no difference between the two beyond what `describe` says. The
-one place it shows is the zero-copy frame path: Darwin has a platform-surface
-frame kind in the ABI and Linux does not yet, so a Linux build does not claim
-`CAP_SURFACE` and takes host planes. See "Measured" below for what that
-costs.
+one place it shows is the currency of a GPU-resident frame: on Darwin a plane
+is an `IOSurfaceRef` (ruling 5), on Linux it is a **dma-buf** (ruling 10 /
+ADR 0029). Both builds claim `CAP_SURFACE` — on Linux only where the driver
+can actually import one, which `describe` checks at load time.
 
 ## Why this is a separate repo
 
@@ -44,11 +44,12 @@ LunaLux without asking us. This repo is the first one, and the worked example.
 
 - **Encodes and decodes** 4:4:4 and 4:2:0, 8-bit and 10-bit, up to 16384
   square (the bitstream's own limit).
-- **Takes a frame from the GPU or from host memory**, where the platform has
-  a GPU frame kind. On macOS an IOSurface-backed frame costs no staging copy
-  at all, which is the ~1.9 ms/frame at 1080p 4:4:4 10-bit that ADR 0025
-  exists to stop a GPU producer paying. On Linux there is no such frame kind
-  in the ABI yet and every frame crosses as host memory.
+- **Takes a frame from the GPU or from host memory.** A GPU-resident frame
+  costs no staging copy at all: ~1.9 ms/frame at 1080p on macOS, and rather
+  more than that on a discrete GPU — a 4K 4:4:4 10-bit encode on an A6000 is
+  **4.1 ms through a dma-buf against 61 ms through host planes**, for the
+  same bitstream byte for byte. That is what ADR 0025 exists to stop a GPU
+  producer paying.
 - **Reports the packet count before any packet is taken**, because the
   ST 2110-21 pacer needs N at frame start.
 - **Tolerates loss by contract.** Packets arrive in any order, or not at all;
@@ -81,23 +82,27 @@ back whole. C-01 measured 1592 bytes. The payload format splits it
 
 ### Linux, Vulkan backend
 
-On an RTX A6000, GPU interval per frame — which is the honest number here,
-because a Linux build has no zero-copy path and its wall clock is dominated
-by getting the frame across PCIe:
+On an RTX A6000. GPU interval is the codec's own cost; the two wall-clock
+columns are what a host actually waits for, through each frame kind:
 
-| | encode | decode | wall-clock encode |
+| | GPU encode | encode, dma-buf | encode, host planes |
 |---|---|---|---|
-| 1080p 4:2:0 8-bit | 0.135 ms | 0.066 ms | 1.081 ms |
-| 1080p 4:4:4 10-bit | **0.184 ms** | **0.115 ms** | 3.338 ms |
-| 2160p 4:2:0 8-bit | 0.324 ms | 0.197 ms | 14.471 ms |
-| 2160p 4:4:4 10-bit | **0.447 ms** | **0.367 ms** | 60.916 ms |
+| 1080p 4:2:0 8-bit | 0.135 ms | 0.596 ms | 1.101 ms |
+| 1080p 4:4:4 10-bit | **0.184 ms** | **0.647 ms** | 3.331 ms |
+| 2160p 4:2:0 8-bit | 0.324 ms | 3.842 ms | 14.427 ms |
+| 2160p 4:4:4 10-bit | **0.447 ms** | **4.143 ms** | 61.233 ms |
 
-At 60 fps that is 1.1 % of the GPU per 1080p 4:4:4 10-bit encode and 2.7 % at
-4K. The wall-clock column is the gap the missing GPU frame path leaves:
-**1080p is comfortable through this ABI on Linux and 4K is not**, and the
-codec is not what makes it so. `research/c10-linux-vulkan.md` has the full
-tables, the per-stage breakdown, and the evidence for where the wall-clock
-time actually goes.
+The two right-hand columns produce **identical bitstreams**, byte for byte:
+the frame kind is a transport, not a codec change. Decode at 4K is 0.338 ms
+through a dma-buf against 25.960 through host planes.
+
+C-10 measured only the right-hand column and concluded, correctly for the
+time, that "this backend is a 1080p part on Linux". It is not any more: at
+60 fps a 4K 4:4:4 10-bit encode is 25 % of a frame interval.
+`research/c11-dmabuf.md` has the before/after tables, where the 60 ms
+actually went, what a dma-buf import costs, and why a 10-bit plane is
+imported as `R8G8_UNORM`; `research/c10-linux-vulkan.md` has the per-stage
+GPU breakdown.
 
 `scripts/acceptance.sh` re-measures all of it on whichever backend this
 machine builds, and fails if the quality floor or (on macOS) the encode
@@ -167,8 +172,10 @@ include/lunalux_codec.h   the ABI, a copy of the engine's (see CLAUDE.md)
 src/                      the plugin shim -- everything not platform-specific
 src/backend.h             where the line between the two backends is drawn
 src/metal/                the Darwin half: IOSurfaces, MTLTextures, readback
-src/vulkan/               the Linux half: the device, the decode, the errors
+src/vulkan/               the Linux half: device, dma-buf import, encode/decode
+include/lunalux_codec_dmabuf.h  ruling 10's frame kind, proposed (see the file)
 tools/probe.c             a minimal host: dlopen, dlsym, drive, measure
+tools/dmabuf_producer.c   Linux: a GPU producer for the probe to hand over
 tests/                    the chroma unit test and one known answer per backend
 vendor/pyrowave/metal/    PyroWave's Metal port, pinned and patched
 vendor/pyrowave/vulkan/   PyroWave's Vulkan implementation + Granite, ditto
