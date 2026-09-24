@@ -163,5 +163,5 @@ Patents
 PyroWave uses the CDF 9/7 wavelet (Cohen, Daubechies and Feauveau, 1992) and
 no entropy coder at all. C-01 wrote the patent picture down once, with the
 JPEG XS comparison, in its SESSION-NOTES on
-`lunalux-meta/workflow/task-briefs/C-01-compression-recon.md`. Cite that
+`lunalux-meta/workflow/task-briefs/archive/C-01-compression-recon.md`. Cite that
 rather than re-litigating it.
