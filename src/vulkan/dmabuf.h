@@ -1,7 +1,7 @@
 /* The Linux GPU-resident frame kind: importing a host dma-buf plane.
  *
  * Ruling 10 / ADR 0029. The host owns a buffer the GPU already holds, hands
- * over one descriptor per plane (`include/lunalux_codec_dmabuf.h`), and this
+ * over one descriptor per plane (`lunalux_codec_dmabuf_plane`, Ruling 10), and this
  * is where those descriptors become `VkImage`s PyroWave can encode from
  * without a byte crossing PCIe.
  *
@@ -14,7 +14,7 @@
 #define LUNALUX_PYROWAVE_VULKAN_DMABUF_H
 
 #include "internal.h"
-#include "lunalux_codec_dmabuf.h"
+#include "lunalux_codec.h"
 
 /* Can this machine honour a dma-buf frame?
  *
@@ -61,10 +61,13 @@ typedef struct llp_dmabuf_binding
 	 * knows the frame has landed. */
 	pyrowave_sync_object fence;
 
-	/* A timeline the decode path signals and then waits on, so that
-	 * `decode_finish` has really finished when it returns. Unused on the
-	 * encode side, where `compute_num_packets` already waits. */
+	/* The timeline the decode path signals and then waits on, and the value
+	 * this call signals, so that `decode_finish` has really finished when it
+	 * returns. Borrowed from the decoder, which keeps one for its life
+	 * (LX-09: creating an exportable semaphore per frame cost 0.5-1.6 ms).
+	 * Unused on the encode side, where `compute_num_packets` already waits. */
 	pyrowave_sync_object done;
+	uint64_t done_value;
 } llp_dmabuf_binding;
 
 /* Validate a kind-2 frame and import its planes.
@@ -90,10 +93,12 @@ void llp_dmabuf_unbind(llp_dmabuf_binding *binding, pyrowave_sync_object *keep_f
  *
  * The ABI says `decode_finish` produces the frame, so it has to be on the
  * device's memory by the time the call returns -- and unlike the encode path,
- * nothing downstream of a GPU decode waits for anything. Returns false with
- * `why` set if the timeline could not be made, in which case the caller falls
- * back to no release sync and says so. */
+ * nothing downstream of a GPU decode waits for anything. `*timeline` is the
+ * caller's, created here on first use and reused after, with `*value`
+ * advanced once per call. Returns false with `why` set if the timeline could
+ * not be made; the caller must then not decode (LX-09). */
 bool llp_dmabuf_arm_completion(llp_device *device, llp_dmabuf_binding *binding,
+                               pyrowave_sync_object *timeline, uint64_t *value,
                                char *why, size_t why_size);
 bool llp_dmabuf_await_completion(llp_dmabuf_binding *binding, char *why, size_t why_size);
 

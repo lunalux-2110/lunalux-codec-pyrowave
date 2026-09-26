@@ -168,12 +168,11 @@ archive it is not, and nothing here pretends otherwise.
 ## Layout
 
 ```
-include/lunalux_codec.h   the ABI, a copy of the engine's (see CLAUDE.md)
+include/lunalux_codec.h   the ABI, a copy of the engine's (see CLAUDE.md), ruling 10 included
 src/                      the plugin shim -- everything not platform-specific
 src/backend.h             where the line between the two backends is drawn
 src/metal/                the Darwin half: IOSurfaces, MTLTextures, readback
 src/vulkan/               the Linux half: device, dma-buf import, encode/decode
-include/lunalux_codec_dmabuf.h  ruling 10's frame kind, proposed (see the file)
 tools/probe.c             a minimal host: dlopen, dlsym, drive, measure
 tools/dmabuf_producer.c   Linux: a GPU producer for the probe to hand over
 tests/                    the chroma unit test and one known answer per backend

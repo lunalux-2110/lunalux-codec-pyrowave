@@ -360,7 +360,13 @@ bool llp_dmabuf_runtime_supported(void)
 
 /* --- the import cache -------------------------------------------------- */
 
-#define LLP_DMABUF_CACHE_SLOTS 8
+/* Sized for a host's whole pool, not for one frame (LX-09). The engine's
+ * receive pool is 6 frames of 3 planes and a display holds frames while it
+ * reads them, so the host cycles through every one of its buffers; with 8
+ * slots that is a miss -- a 0.4-1 ms re-import -- on nearly every frame. 48 is
+ * 16 frames' worth. An entry costs a duplicated descriptor and an image
+ * object, not memory: the buffer is the host's. */
+#define LLP_DMABUF_CACHE_SLOTS 48
 
 typedef struct cache_entry
 {
@@ -830,19 +836,40 @@ int32_t llp_dmabuf_bind(llp_device *device, llp_dmabuf_cache **cache_slot,
 }
 
 bool llp_dmabuf_arm_completion(llp_device *device, llp_dmabuf_binding *binding,
+                               pyrowave_sync_object *timeline, uint64_t *value,
                                char *why, size_t why_size)
 {
 	(void)why_size;
 
+	if (*timeline)
+	{
+		binding->done = *timeline;
+		binding->done_value = ++*value;
+		binding->release.sync.semaphore = pyrowave_sync_object_get_semaphore(*timeline);
+		binding->release.sync.value = binding->done_value;
+		return true;
+	}
+
 	/* Exportable rather than imported -- `pyrowave_sync_object_create` reads
 	 * an invalid external handle as "make me one". A timeline, because a
-	 * binary semaphore has no CPU wait and waiting is the whole point. */
+	 * binary semaphore has no CPU wait and waiting is the whole point.
+	 *
+	 * **`VK_SEMAPHORE_IMPORT_TEMPORARY_BIT`, although nothing is imported**
+	 * (LX-09). `pyrowave.h` says `import_flags` is "only relevant for
+	 * importing", but `pyrowave_sync_object_create` refuses a create with no
+	 * handle *unless* the flag is set -- the check reads inverted. With 0
+	 * here every create failed with INVALID_ARGUMENT, the decode path fell
+	 * back to not waiting, and `decode_finish` returned before the GPU had
+	 * written the frame: a host reading its buffer straight away got the
+	 * previous picture. The flag is never acted on, because no handle is
+	 * imported; the `vendor/` tree is left as it is. If upstream corrects
+	 * the check, this create fails loudly (below) rather than silently. */
 	pyrowave_sync_object_create_info info = {
 		llp_device_pw(device),
 		(pyrowave_os_handle)(uintptr_t)-1,
 		VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
 		VK_SEMAPHORE_TYPE_TIMELINE,
-		0
+		VK_SEMAPHORE_IMPORT_TEMPORARY_BIT
 	};
 
 	pyrowave_clear_last_log_message();
@@ -854,7 +881,10 @@ bool llp_dmabuf_arm_completion(llp_device *device, llp_dmabuf_binding *binding,
 		return false;
 	}
 
+	*timeline = done;
+	*value = 1;
 	binding->done = done;
+	binding->done_value = 1;
 	binding->release.sync.semaphore = pyrowave_sync_object_get_semaphore(done);
 	binding->release.sync.value = 1;
 	return true;
@@ -869,7 +899,7 @@ bool llp_dmabuf_await_completion(llp_dmabuf_binding *binding, char *why, size_t 
 
 	pyrowave_clear_last_log_message();
 	const pyrowave_result r =
-		pyrowave_sync_object_cpu_wait(binding->done, 1, UINT64_MAX);
+		pyrowave_sync_object_cpu_wait(binding->done, binding->done_value, UINT64_MAX);
 	if (r != PYROWAVE_SUCCESS)
 	{
 		llp_from_pyrowave(why, "waiting for the decode to land in the host's buffer", r);
@@ -891,9 +921,6 @@ void llp_dmabuf_unbind(llp_dmabuf_binding *binding, pyrowave_sync_object *keep_f
 	*keep_fence = binding->fence;
 	binding->fence = NULL;
 
-	if (binding->done)
-	{
-		pyrowave_sync_object_destroy(binding->done);
-		binding->done = NULL;
-	}
+	/* The completion timeline is the decoder's, not the call's. */
+	binding->done = NULL;
 }

@@ -23,7 +23,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "lunalux_codec_dmabuf.h"
+#include "lunalux_codec.h"
 
 typedef struct dmabuf_producer dmabuf_producer;
 typedef struct dmabuf_frame dmabuf_frame;

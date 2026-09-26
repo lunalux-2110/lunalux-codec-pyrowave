@@ -997,7 +997,7 @@ void dmabuf_frame_planes(const dmabuf_frame *f, lunalux_codec_dmabuf_plane out[3
 		out[i].pitch = f->plane[i].pitch;
 		out[i].modifier = f->modifier;
 		/* The producer submitted and waited, so there is nothing to wait on. */
-		out[i].acquire_fence_fd = LUNALUX_CODEC_DMABUF_NO_FENCE;
+		out[i].acquire_fence_fd = -1; /* "already complete" (ruling 10) */
 		out[i].reserved = 0;
 	}
 }
