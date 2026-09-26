@@ -65,7 +65,7 @@
  * unless the Vulkan headers came first. */
 #include <vulkan/vulkan.h>
 #include "pyrowave.h"
-#include "lunalux_codec_dmabuf.h"
+#include "lunalux_codec.h"
 
 #define LLP_HAVE_SURFACES 1
 #define LLP_HAVE_IOSURFACE 0

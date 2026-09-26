@@ -10,6 +10,21 @@ measured, so every figure below is directly comparable to
 default 6 bpp ceiling, which the rate control does not reach: the bitstreams
 land at 2.2–2.7 bpp.
 
+> **LX-09 correction (2026-09-26): the dma-buf *decode* figures below are
+> too low.** The release timeline §6 describes was never created:
+> `pyrowave_sync_object_create` refuses a handle-less create unless
+> `import_flags` carries `VK_SEMAPHORE_IMPORT_TEMPORARY_BIT`, the decode
+> path remembered the failure in a static, and every decode returned before
+> the GPU had written the host's buffer. So "decode (dma-buf)" measured the
+> submission, not the decode — and a host reading its buffer straight after
+> got the previous frame (the engine's first real consumer showed frame N-1
+> in frame N). With the wait in place, this repo's own acceptance measures
+> dma-buf decode at **0.44 ms at 1080p and 1.1 ms at 2160p** back to back;
+> a 60 fps stream, where the GPU idles between frames and drops its clocks,
+> costs 2.2 ms (1080p) and 5.5 ms (2160p) at default clocks, 1.7 and 2.3 ms
+> with the clocks locked. The encode figures are unaffected (encode waits in
+> `compute_num_packets`). LX-09's SESSION-NOTES carry the detail.
+
 ## 1. Where the 60 ms went, and it is not what C-10 guessed
 
 C-10 §3 left a labelled hypothesis: that most of a 4K encode's 60.9 ms was

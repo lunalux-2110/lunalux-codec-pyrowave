@@ -48,12 +48,12 @@
 struct llp_dec_backend
 {
 	llp_dmabuf_cache *cache;
-};
 
-/* Whether the release timeline is available. Set once, on the first decode
- * that tries: a device that cannot make a timeline semaphore is not going to
- * start. */
-static bool g_completion_unavailable;
+	/* The release timeline every dma-buf decode signals and waits on, and
+	 * the last value signalled. One for the decoder's life (LX-09). */
+	pyrowave_sync_object done;
+	uint64_t done_value;
+};
 
 void llp_backend_decoder_teardown(lunalux_codec_decoder dec)
 {
@@ -61,6 +61,9 @@ void llp_backend_decoder_teardown(lunalux_codec_decoder dec)
 		return;
 
 	llp_dmabuf_cache_destroy(dec->backend->cache);
+	/* Idle by now: every decode waited for its own value to land. */
+	if (dec->backend->done)
+		pyrowave_sync_object_destroy(dec->backend->done);
 	free(dec->backend);
 	dec->backend = NULL;
 }
@@ -90,11 +93,23 @@ static int32_t decode_to_dmabuf(lunalux_codec_decoder dec, const lunalux_codec_f
 	 * `compute_num_packets` waits before a single byte is taken -- nothing
 	 * downstream of a GPU decode waits for anything. A host that read its own
 	 * buffer straight after would be racing the decoder for the pixels it
-	 * asked for. So the decode gets a release timeline and this blocks on it. */
-	char armed_why[LLP_ERR_SIZE];
-	if (!g_completion_unavailable &&
-	    !llp_dmabuf_arm_completion(dec->device, &binding, armed_why, sizeof(armed_why)))
-		g_completion_unavailable = true;
+	 * asked for. So the decode gets a release timeline and this blocks on it.
+	 *
+	 * **And a decode that cannot wait does not happen** (LX-09). This used to
+	 * remember a failed arm in a static and carry on without the wait, which
+	 * is what every decode on the-brain did (`llp_dmabuf_arm_completion` says
+	 * why the arm failed): the host was handed its buffer
+	 * with the previous frame still in it, no error, no diagnostic -- the
+	 * Ruling 1 outcome. Refusing by name is the honest alternative. */
+	if (!llp_dmabuf_arm_completion(dec->device, &binding, &dec->backend->done,
+	                               &dec->backend->done_value, dec->error, LLP_ERR_SIZE))
+	{
+		pyrowave_sync_object unused = NULL;
+		llp_dmabuf_unbind(&binding, &unused);
+		if (unused)
+			pyrowave_sync_object_destroy(unused);
+		return LUNALUX_CODEC_ERR_BACKEND;
+	}
 
 	pyrowave_clear_last_log_message();
 	const pyrowave_result r = pyrowave_decoder_decode_gpu_buffer(
