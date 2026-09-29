@@ -395,3 +395,25 @@ int32_t llp_backend_decode(lunalux_codec_decoder dec, const lunalux_codec_frame 
 	}
 	return result;
 }
+
+/* C-12: the Metal port times each encode stage as its own pass. */
+bool llp_backend_encode_timing_enable(lunalux_codec_encoder enc)
+{
+	return pyrowave_encoder_set_stage_timing(enc->pw, true);
+}
+
+bool llp_backend_encode_times(lunalux_codec_encoder enc, llp_encode_times *out)
+{
+	pyrowave_encoder_stage_times t;
+	if (pyrowave_encoder_get_stage_times(enc->pw, &t) != PYROWAVE_SUCCESS)
+		return false;
+
+	out->wavelet_ms = t.wavelet_ms;
+	out->quant_ms = t.quant_ms;
+	out->analyze_ms = t.analyze_ms;
+	out->resolve_ms = t.resolve_ms;
+	out->pack_ms = t.pack_ms;
+	out->command_buffer_ms = t.command_buffer_ms;
+	out->stages_valid = t.stages_valid != 0;
+	return true;
+}

@@ -39,6 +39,7 @@
 #define PROBE_HAVE_IOSURFACE 1
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
+#import <Metal/Metal.h>
 #include <mach/mach_time.h>
 #else
 #define PROBE_HAVE_SURFACES 1
@@ -685,6 +686,39 @@ static lunalux_codec_frame frame_of(const lunalux_codec_config *c, uint32_t kind
 	return f;
 }
 
+/* A real frame for `roundtrip --image` (C-12): planar 4:4:4, 16 bits a
+ * sample little-endian, Y then Cb then Cr, each width*height samples -- the
+ * ABI's own 10-bit crossing (full-range 16-bit). The synthetic picture is a
+ * smooth gradient, and the encode's cost depends on the content: a wall of
+ * bars and burnt-in words is mostly flat with hard edges. */
+static bool picture_load(picture *pic, const char *path)
+{
+	if (pic->bytes_per_sample != 2 || pic->chroma_width != pic->width ||
+	    pic->chroma_height != pic->height)
+	{
+		fail("--image takes a 4:4:4 10-bit frame; use --chroma 444 --depth 10");
+		return false;
+	}
+
+	FILE *f = fopen(path, "rb");
+	if (!f)
+	{
+		fail("cannot open %s", path);
+		return false;
+	}
+
+	bool ok = true;
+	const size_t row = (size_t)pic->width * 2;
+	for (int i = 0; i < 3 && ok; i++)
+		for (int y = 0; y < pic->height && ok; y++)
+			ok = fread(pic->plane[i] + (size_t)y * pic->stride[i], 1, row, f) == row;
+	fclose(f);
+
+	if (!ok)
+		fail("%s is shorter than a %dx%d 4:4:4 16-bit frame", path, pic->width, pic->height);
+	return ok;
+}
+
 /* ------------------------------------------------------------- landmines */
 
 static lunalux_codec_config good_config(void)
@@ -936,6 +970,9 @@ typedef struct options
 	int drop_every;
 	const char *golden;
 	bool write_golden;
+	const char *image;   /* roundtrip: a real frame instead of the synthetic one */
+	bool encode_only;    /* roundtrip: time the encode alone (C-12) */
+	bool host_textures;  /* roundtrip: hold our own Metal textures over the input surfaces */
 } options;
 
 /* One encode/decode cycle. `drop_every` > 0 withholds every Nth packet from
@@ -959,6 +996,14 @@ static bool cycle(const api *a, lunalux_codec_encoder enc, lunalux_codec_decoder
 
 	if (!packets_take(a, enc, count, boundary, pk))
 		return false;
+
+	/* --encode-only: back-to-back encodes, which is what keeps the GPU's
+	 * clock where a sending wall keeps it. */
+	if (!dec)
+	{
+		*decode_ms = 0.0;
+		return true;
+	}
 
 	*dropped = 0;
 	for (int i = 0; i < pk->count; i++)
@@ -989,13 +1034,17 @@ static bool cycle(const api *a, lunalux_codec_encoder enc, lunalux_codec_decoder
 
 static int run_roundtrip(const api *a, const options *o)
 {
-	printf("roundtrip %dx%d %s %d-bit, %s path, %d frames\n",
+	printf("roundtrip %dx%d %s %d-bit, %s path, %d frames%s%s%s\n",
 	       o->width, o->height, o->is444 ? "444" : "420", o->depth,
-	       o->use_surface ? LLP_PROBE_SURFACE_NAME : "host-planes", o->frames);
+	       o->use_surface ? LLP_PROBE_SURFACE_NAME : "host-planes", o->frames,
+	       o->image ? ", " : "", o->image ? o->image : "",
+	       o->encode_only ? ", encode only" : "");
 
 	picture pic;
 	if (!picture_make(&pic, o->width, o->height, o->is444, o->depth))
 	{ fail("out of memory building the picture"); return 1; }
+	if (o->image && !picture_load(&pic, o->image))
+	{ picture_free(&pic); return 1; }
 
 	lunalux_codec_config config = {
 		.width = o->width, .height = o->height,
@@ -1026,6 +1075,10 @@ static int run_roundtrip(const api *a, const options *o)
 #if PROBE_HAVE_IOSURFACE
 	IOSurfaceRef in_surface[3] = { NULL, NULL, NULL };
 	IOSurfaceRef out_surface[3] = { NULL, NULL, NULL };
+	/* --host-textures: what the wall does -- its compositor keeps a texture
+	 * over every pool surface for its whole life (C-12). */
+	id<MTLDevice> host_device = nil;
+	id<MTLTexture> host_texture[3] = { nil, nil, nil };
 #endif
 #if PROBE_HAVE_DMABUF
 	dmabuf_producer *producer = NULL;
@@ -1073,6 +1126,26 @@ static int run_roundtrip(const api *a, const options *o)
 			surface_write(in_surface[i], pic.plane[i], pic.stride[i], h[i]);
 			in_frame.surfaces[i] = in_surface[i];
 			out_frame.surfaces[i] = out_surface[i];
+		}
+		if (o->host_textures)
+		{
+			host_device = MTLCreateSystemDefaultDevice();
+			for (int i = 0; i < 3; i++)
+			{
+				MTLTextureDescriptor *desc = [MTLTextureDescriptor
+					texture2DDescriptorWithPixelFormat:pic.bytes_per_sample == 2 ?
+					                                   MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm
+					                             width:(NSUInteger)w[i]
+					                            height:(NSUInteger)h[i]
+					                         mipmapped:NO];
+				desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+				desc.storageMode = MTLStorageModeShared;
+				host_texture[i] = [host_device newTextureWithDescriptor:desc
+				                                              iosurface:in_surface[i]
+				                                                  plane:0];
+				if (!host_texture[i])
+				{ fail("could not wrap an input surface as a host texture"); goto cleanup; }
+			}
 		}
 #elif PROBE_HAVE_DMABUF
 		producer = dmabuf_producer_create(dmabuf_why, sizeof(dmabuf_why));
@@ -1144,7 +1217,7 @@ static int run_roundtrip(const api *a, const options *o)
 	for (int f = 0; f < o->frames; f++)
 	{
 		packets_free(&pk);
-		if (!cycle(a, enc, dec, &in_frame, &out_frame, boundary, 0,
+		if (!cycle(a, enc, o->encode_only ? NULL : dec, &in_frame, &out_frame, boundary, 0,
 		           &enc_ms[f], &dec_ms[f], &pk, &dropped))
 			goto measure_done;
 	}
@@ -1165,7 +1238,8 @@ measure_done:
 #endif
 
 	quality q;
-	measure(&pic, &out_planes, &q);
+	if (!o->encode_only)
+		measure(&pic, &out_planes, &q);
 
 	/* Discard the first 10% as warm-up, as C-01 did, so the numbers are
 	 * comparable to its table rather than to its first frame. */
@@ -1178,14 +1252,21 @@ measure_done:
 	printf("  packets         %d (largest %zu bytes, %d over the 1200-byte request)\n",
 	       pk.count, pk.largest, pk.oversized);
 	printf("  bitstream       %zu bytes, %.3f bpp\n", pk.total, bpp);
+	/* The last frame's wire bytes: two builds that hash the same here
+	 * produced the same bitstream for this picture (C-12). */
+	printf("  wire hash       %016llx\n",
+	       (unsigned long long)fnv1a(1469598103934665603ULL, pk.data, pk.total));
 	printf("  encode          %.3f ms/frame (median of %d)\n", e_med, n);
-	printf("  decode          %.3f ms/frame\n", d_med);
-	printf("  worst error     %u codes of %d\n", q.worst_error, pic.max_code);
-	printf("  psnr            Y %.2f  Cb %.2f  Cr %.2f dB\n", q.psnr[0], q.psnr[1], q.psnr[2]);
+	if (!o->encode_only)
+	{
+		printf("  decode          %.3f ms/frame\n", d_med);
+		printf("  worst error     %u codes of %d\n", q.worst_error, pic.max_code);
+		printf("  psnr            Y %.2f  Cb %.2f  Cr %.2f dB\n", q.psnr[0], q.psnr[1], q.psnr[2]);
 
-	check(q.worst_error <= o->max_error, "worst error is within the quality floor");
-	if (q.worst_error > o->max_error)
-		fail("worst error %u exceeds the floor of %u codes", q.worst_error, o->max_error);
+		check(q.worst_error <= o->max_error, "worst error is within the quality floor");
+		if (q.worst_error > o->max_error)
+			fail("worst error %u exceeds the floor of %u codes", q.worst_error, o->max_error);
+	}
 
 	if (o->max_encode_ms > 0)
 	{
@@ -1702,6 +1783,73 @@ done:
  * one instance repeating itself could repeat a stale buffer and look
  * deterministic, which is the failure this test would otherwise miss.
  */
+/* Every sample a pseudo-random code: a frame whose rate control fills far more
+ * of the encoder's RD table than a smooth picture does (C-12). */
+static bool picture_noise(picture *dst, const picture *like)
+{
+	if (!picture_make(dst, like->width, like->height,
+	                  like->chroma_width == like->width, like->max_code > 255 ? 10 : 8))
+		return false;
+
+	uint32_t state = 0x12345678u;
+	const int w[3] = { like->width, like->chroma_width, like->chroma_width };
+	const int h[3] = { like->height, like->chroma_height, like->chroma_height };
+	for (int p = 0; p < 3; p++)
+		for (int y = 0; y < h[p]; y++)
+			for (int x = 0; x < w[p]; x++)
+			{
+				state = state * 1664525u + 1013904223u;
+				store(dst->plane[p] + (size_t)y * dst->stride[p], x,
+				      (state >> 8) % (uint32_t)(like->max_code + 1), dst->bytes_per_sample);
+			}
+	return true;
+}
+
+/* The wire hash of the second frame an encoder produces, `second` after
+ * `first`. The second frame on purpose: the bitstream carries a sequence
+ * count, so only two second frames compare. */
+static bool second_frame_hash(const api *a, const lunalux_codec_config *config,
+                              const picture *first, const picture *second, uint64_t *hash)
+{
+	lunalux_codec_encoder enc = a->v.encoder_create(config);
+	if (!enc) { fail("encoder_create: %s", a->v.create_error()); return false; }
+
+	bool ok = true;
+	const picture *order[2] = { first, second };
+	for (int f = 0; f < 2 && ok; f++)
+	{
+		lunalux_codec_frame frame =
+			frame_of(config, LUNALUX_CODEC_FRAME_HOST_PLANES, config->chroma);
+		for (int i = 0; i < 3; i++)
+		{
+			frame.planes[i] = order[f]->plane[i];
+			frame.strides[i] = order[f]->stride[i];
+		}
+
+		int32_t n = a->v.encode_begin(enc, &frame);
+		if (n < 0)
+		{
+			fail("encode_begin returned %d: %s", n, a->v.encoder_last_error(enc));
+			ok = false;
+			break;
+		}
+
+		packets pk = { 0 };
+		ok = packets_take(a, enc, n, 1200, &pk);
+		if (ok && f == 1)
+		{
+			uint64_t h = 0xcbf29ce484222325ull;
+			for (int i = 0; i < pk.count; i++)
+				h = fnv1a(h, pk.data + pk.offset[i], pk.size[i]);
+			*hash = h;
+		}
+		packets_free(&pk);
+	}
+
+	a->v.encoder_destroy(enc);
+	return ok;
+}
+
 static int run_determinism(const api *a, const options *o)
 {
 	printf("determinism\n");
@@ -1776,6 +1924,29 @@ static int run_determinism(const api *a, const options *o)
 	check(total[0] == total[1] && total[1] == total[2], "the byte total repeats");
 	check(hash[0] == hash[1] && hash[1] == hash[2],
 	      "THE WIRE BYTES REPEAT -- no uninitialised memory reaches a packet");
+
+	/* And across frames (C-12). An encoder keeps scratch between frames, and
+	 * the Metal port stopped clearing its whole rate-control table every frame
+	 * (`rdo-frame-tag.patch`): a slot another frame wrote must read as empty.
+	 * A noise frame first fills far more of that table than this picture
+	 * does, so any of its leftovers that leaked would change the bytes. */
+	{
+		picture noise;
+		if (!picture_noise(&noise, &pic)) { fail("out of memory"); rc = 1; goto done; }
+
+		uint64_t after_self = 0, after_noise = 0;
+		if (!second_frame_hash(a, &config, &pic, &pic, &after_self) ||
+		    !second_frame_hash(a, &config, &noise, &pic, &after_noise))
+			rc = 1;
+		picture_free(&noise);
+		if (rc)
+			goto done;
+
+		printf("  frame 2 after itself    wire %016llx\n", (unsigned long long)after_self);
+		printf("  frame 2 after noise     wire %016llx\n", (unsigned long long)after_noise);
+		check(after_self == after_noise,
+		      "the frame before leaves nothing behind -- the same bytes after any frame");
+	}
 
 done:
 	picture_free(&pic);
@@ -1956,6 +2127,11 @@ static void usage(void)
 		"  --max-error N       quality floor in codes (default 4 at 10-bit, 2 at 8)\n"
 		"  --max-encode-ms X   fail if median encode exceeds this\n"
 		"  --golden PATH       the known-answer file\n"
+		"  --image FILE        roundtrip: a real 4:4:4 16-bit planar frame (Y, Cb, Cr)\n"
+		"  --encode-only       roundtrip: encode back to back, no decode or quality check\n"
+		"  --host-textures     roundtrip (macOS): hold a Metal texture over each input\n"
+		"                      surface, as the wall's compositor does\n"
+		"  LUNALUX_CODEC_TIMING=1 in the environment: the encode's GPU time per stage\n"
 		"  --write-golden      write it instead of checking it\n");
 }
 
@@ -1997,6 +2173,9 @@ int main(int argc, char **argv)
 		else if (!strcmp(arg, "--max-error") && i + 1 < argc) o.max_error = (uint32_t)atoi(argv[++i]);
 		else if (!strcmp(arg, "--max-encode-ms") && i + 1 < argc) o.max_encode_ms = atof(argv[++i]);
 		else if (!strcmp(arg, "--golden") && i + 1 < argc) o.golden = argv[++i];
+		else if (!strcmp(arg, "--image") && i + 1 < argc) o.image = argv[++i];
+		else if (!strcmp(arg, "--encode-only")) o.encode_only = true;
+		else if (!strcmp(arg, "--host-textures")) o.host_textures = true;
 		else if (!strcmp(arg, "--write-golden")) o.write_golden = true;
 		else if (arg[0] == '-') { usage(); return 2; }
 		else if (!command) command = arg;

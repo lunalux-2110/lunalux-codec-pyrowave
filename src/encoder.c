@@ -88,6 +88,8 @@ lunalux_codec_encoder llp_encoder_create(const lunalux_codec_config *config)
 		return NULL;
 	}
 
+	llp_timing_init(enc);
+
 	if (!llp_handle_register(enc, LLP_KIND_ENCODER))
 	{
 		llp_set_error(create_error, "out of memory registering the encoder handle");
@@ -112,6 +114,7 @@ void llp_encoder_destroy(lunalux_codec_encoder encoder)
 	 * in `pyrowave_encoder_destroy`, and the backend half may be holding
 	 * objects -- an imported image, an acquire semaphore -- that a pending
 	 * submission still references. Idle, then free. */
+	llp_timing_finish(encoder);
 	pyrowave_encoder_destroy(encoder->pw);
 	llp_backend_encoder_teardown(encoder);
 
@@ -368,6 +371,9 @@ int32_t llp_encode_begin(lunalux_codec_encoder encoder, const lunalux_codec_fram
 	                                                        encoder->packet_boundary, &count);
 	if (r != PYROWAVE_SUCCESS)
 		return llp_from_pyrowave(encoder->error, "compute_num_packets", r);
+
+	/* The packet count waited for the GPU, so the frame's times are in. */
+	llp_timing_note_frame(encoder);
 
 	if (!ensure_packets(encoder, count))
 	{

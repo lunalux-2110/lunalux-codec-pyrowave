@@ -63,7 +63,7 @@ struct AnalyzePush
 	uint32_t total_wg_count;
 	uint32_t num_blocks_aligned;
 	uint32_t block_index_shamt;
-	uint32_t padding;
+	uint32_t rdo_tag; // LunaLux (rdo-frame-tag.patch); was padding
 };
 static_assert(sizeof(AnalyzePush) == 48, "AnalyzePush layout mismatch.");
 
@@ -71,8 +71,21 @@ struct ResolvePush
 {
 	uint32_t target_payload_size;
 	uint32_t num_blocks_per_subdivision;
+	uint32_t rdo_tag; // LunaLux (rdo-frame-tag.patch)
 };
-static_assert(sizeof(ResolvePush) == 8, "ResolvePush layout mismatch.");
+static_assert(sizeof(ResolvePush) == 12, "ResolvePush layout mismatch.");
+
+// LunaLux (rdo-frame-tag.patch): analyze_rate_control writes each RD operation into a
+// direct-mapped (block, bucket) table and resolve_rate_control reads a slot's saving of
+// zero as "empty", so upstream cleared the whole table every frame -- 33.5 MB at 4K
+// 4:4:4, against ~8 KB of counters in front of it. Now each operation carries the
+// frame's tag above its quant level and resolve treats any other tag as empty, which is
+// what the clear gave it. The table itself is cleared only when the tag starts over:
+// on the first frame (a new buffer's contents are undefined) and when the 23-bit tag
+// wraps, once every ~39 hours at 60 fps. The bitstream is unchanged by construction.
+constexpr uint32_t RDOTagMax = (1u << 23) - 1;
+constexpr size_t RDOBucketCountersSize =
+		RDOBucketOffset + size_t(NumRDOBuckets) * BlockSpaceSubdivision * sizeof(uint32_t);
 
 struct BlockPackingPush
 {
@@ -268,6 +281,13 @@ struct pyrowave_encoder_opaque
 #endif
 
 	uint32_t sequence_count = 0;
+	uint32_t rdo_tag = 0; // LunaLux (rdo-frame-tag.patch): 1..RDOTagMax once encoding
+
+	// LunaLux (encode-stage-timing.patch): two timestamps per stage when on.
+	id<MTLCounterSampleBuffer> stage_samples;
+	bool stage_timing = false;
+	bool stage_samples_pending = false;
+	pyrowave_encoder_stage_times stage_times = {};
 
 	// No destructor: ARC releases every buffer, the queue and any pending command
 	// buffer, and Metal keeps whatever an in-flight encode still references alive.
@@ -759,6 +779,7 @@ void dispatch_analyze_rdo(pyrowave_encoder encoder, id<MTLComputeCommandEncoder>
 		push.total_wg_count = uint32_t(layout.block_count_32x32);
 		push.num_blocks_aligned = uint32_t(per_subdivision * BlockSpaceSubdivision);
 		push.block_index_shamt = floor_log2(uint32_t(per_subdivision));
+		push.rdo_tag = encoder->rdo_tag;
 
 		[enc setBytes:&push length:sizeof(push) atIndex:1];
 		[enc dispatchThreadgroups:MTLSizeMake((push.resolution[0] + 31) / 32,
@@ -785,6 +806,7 @@ void dispatch_resolve_rdo(pyrowave_encoder encoder, id<MTLComputeCommandEncoder>
 	ResolvePush push = {};
 	push.target_payload_size = uint32_t(target_size / sizeof(uint32_t));
 	push.num_blocks_per_subdivision = uint32_t(compute_block_count_per_subdivision(layout.block_count_32x32));
+	push.rdo_tag = encoder->rdo_tag;
 
 	[enc setComputePipelineState:encoder->device->resolve_pipeline];
 	[enc setBuffer:encoder->bucket_buffer offset:0 atIndex:0];
@@ -852,6 +874,9 @@ pyrowave_result encode_frame(pyrowave_encoder encoder, id<MTLTexture> const plan
 		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
 
 	encoder->sequence_count = (encoder->sequence_count + 1) & SequenceCountMask;
+	// LunaLux (rdo-frame-tag.patch)
+	encoder->rdo_tag = encoder->rdo_tag % RDOTagMax + 1;
+	const bool clear_rdo_table = encoder->rdo_tag == 1;
 
 	id<MTLCommandBuffer> cmd = [encoder->queue commandBuffer];
 	if (!cmd)
@@ -864,7 +889,11 @@ pyrowave_result encode_frame(pyrowave_encoder encoder, id<MTLTexture> const plan
 	// Accumulated into, so they have to start from zero. The rest of the payload buffer
 	// is fully overwritten by whatever is coded.
 	[blit fillBuffer:encoder->payload_data range:NSMakeRange(0, 2 * sizeof(uint32_t)) value:0];
-	[blit fillBuffer:encoder->bucket_buffer range:NSMakeRange(0, encoder->bucket_buffer.length) value:0];
+	// LunaLux (rdo-frame-tag.patch): the counters every frame, the table when the tag
+	// starts over.
+	[blit fillBuffer:encoder->bucket_buffer
+	           range:NSMakeRange(0, clear_rdo_table ? encoder->bucket_buffer.length : RDOBucketCountersSize)
+	           value:0];
 	[blit fillBuffer:encoder->quant_buffer range:NSMakeRange(0, encoder->quant_buffer.length) value:0];
 	// A block's payload rarely ends on a word boundary and the packer never writes the
 	// leftover bytes of its final word, which still go out on the wire.
@@ -884,32 +913,108 @@ pyrowave_result encode_frame(pyrowave_encoder encoder, id<MTLTexture> const plan
 	// the Vulkan encoder has them. Everything between two barriers is independent -- each
 	// dispatch owns a distinct (component, level, band) region -- and a serial encoder
 	// would barrier between all ~170.
-	id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoderWithDispatchType:
-			bench_serial_dispatch() ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent];
+	//
+	// LunaLux (encode-stage-timing.patch): with stage timing on, each stage is its
+	// own pass instead, bracketed by timestamps, and the pass boundary does the
+	// barrier's job (Metal tracks the hazards between passes on these resources).
+	const MTLDispatchType dispatch_type =
+			bench_serial_dispatch() ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent;
+	const bool timed = encoder->stage_timing && encoder->stage_samples;
+	auto open_pass = [&](NSUInteger stage) -> id<MTLComputeCommandEncoder> {
+		id<MTLComputeCommandEncoder> pass;
+		if (timed)
+		{
+			auto *desc = [MTLComputePassDescriptor computePassDescriptor];
+			desc.dispatchType = dispatch_type;
+			auto *attachment = desc.sampleBufferAttachments[0];
+			attachment.sampleBuffer = encoder->stage_samples;
+			attachment.startOfEncoderSampleIndex = 2 * stage;
+			attachment.endOfEncoderSampleIndex = 2 * stage + 1;
+			pass = [cmd computeCommandEncoderWithDescriptor:desc];
+		}
+		else
+		{
+			pass = [cmd computeCommandEncoderWithDispatchType:dispatch_type];
+		}
+		pass.label = @("pyrowave encode");
+		return pass;
+	};
+	auto next_stage = [&](__strong id<MTLComputeCommandEncoder> &pass, NSUInteger stage, MTLBarrierScope scope) {
+		if (!timed)
+		{
+			stage_barrier(pass, scope);
+			return true;
+		}
+		[pass endEncoding];
+		pass = open_pass(stage);
+		return pass != nil;
+	};
+
+	id<MTLComputeCommandEncoder> enc = open_pass(0);
 	if (!enc)
 		return PYROWAVE_ERROR_GENERIC;
-	enc.label = @("pyrowave encode");
 
 	dispatch_dwt(encoder, enc, planes);
 	// The quantizer samples the coefficients the DWT just wrote.
-	stage_barrier(enc, MTLBarrierScopeTextures);
+	if (!next_stage(enc, 1, MTLBarrierScopeTextures))
+		return PYROWAVE_ERROR_GENERIC;
 	dispatch_quant(encoder, enc);
 	// Rate control analysis reads the per block statistics and payload sizes.
-	stage_barrier(enc, MTLBarrierScopeBuffers);
+	if (!next_stage(enc, 2, MTLBarrierScopeBuffers))
+		return PYROWAVE_ERROR_GENERIC;
 	dispatch_analyze_rdo(encoder, enc);
-	stage_barrier(enc, MTLBarrierScopeBuffers);
+	if (!next_stage(enc, 3, MTLBarrierScopeBuffers))
+		return PYROWAVE_ERROR_GENERIC;
 	dispatch_resolve_rdo(encoder, enc, target_size);
 	// Packing needs the quant decisions resolve just made.
-	stage_barrier(enc, MTLBarrierScopeBuffers);
+	if (!next_stage(enc, 4, MTLBarrierScopeBuffers))
+		return PYROWAVE_ERROR_GENERIC;
 	dispatch_block_packing(encoder, enc);
 
 	[enc endEncoding];
+	encoder->stage_samples_pending = timed;
 	[cmd commit];
 
 	encoder->pending = cmd;
 	encoder->have_result = true;
 
 	return PYROWAVE_SUCCESS;
+}
+
+// LunaLux (encode-stage-timing.patch): read the landed command buffer's times.
+void collect_stage_times(pyrowave_encoder encoder)
+{
+	auto &times = encoder->stage_times;
+	times = {};
+	times.command_buffer_ms = (encoder->pending.GPUEndTime - encoder->pending.GPUStartTime) * 1000.0;
+
+	if (!encoder->stage_samples_pending)
+		return;
+	encoder->stage_samples_pending = false;
+
+	constexpr NSUInteger NumSamples = 10;
+	NSData *data = [encoder->stage_samples resolveCounterRange:NSMakeRange(0, NumSamples)];
+	if (!data || data.length < NumSamples * sizeof(MTLCounterResultTimestamp))
+		return;
+
+	// Apple GPUs report these in nanoseconds.
+	auto *samples = static_cast<const MTLCounterResultTimestamp *>(data.bytes);
+	double stage_ms[5];
+	for (int i = 0; i < 5; i++)
+	{
+		uint64_t start = samples[2 * i].timestamp;
+		uint64_t end = samples[2 * i + 1].timestamp;
+		if (start == MTLCounterErrorValue || end == MTLCounterErrorValue || end < start)
+			return;
+		stage_ms[i] = double(end - start) * 1e-6;
+	}
+
+	times.wavelet_ms = stage_ms[0];
+	times.quant_ms = stage_ms[1];
+	times.analyze_ms = stage_ms[2];
+	times.resolve_ms = stage_ms[3];
+	times.pack_ms = stage_ms[4];
+	times.stages_valid = 1;
 }
 
 // Blocks until the last encode has landed, so the result buffers can be read.
@@ -929,6 +1034,9 @@ pyrowave_result wait_for_result(pyrowave_encoder encoder)
 		encoder->bench_last_gpu_ms =
 				(encoder->pending.GPUEndTime - encoder->pending.GPUStartTime) * 1000.0;
 #endif
+
+		// LunaLux (encode-stage-timing.patch)
+		collect_stage_times(encoder);
 
 		if (encoder->pending.status == MTLCommandBufferStatusError)
 		{
@@ -1171,6 +1279,52 @@ pyrowave_result pyrowave_encoder_create(const pyrowave_encoder_create_info *info
 void pyrowave_encoder_destroy(pyrowave_encoder encoder)
 {
 	delete encoder;
+}
+
+// LunaLux (encode-stage-timing.patch)
+bool pyrowave_encoder_set_stage_timing(pyrowave_encoder encoder, bool enable)
+{
+	if (!encoder)
+		return false;
+
+	encoder->stage_timing = false;
+	if (!enable)
+		return true;
+
+	if (!encoder->stage_samples)
+	{
+		id<MTLDevice> mtl = encoder->device->mtl;
+		if (![mtl supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
+			return false;
+
+		id<MTLCounterSet> timestamps = nil;
+		for (id<MTLCounterSet> set in mtl.counterSets)
+			if ([set.name isEqualToString:MTLCommonCounterSetTimestamp])
+				timestamps = set;
+		if (!timestamps)
+			return false;
+
+		auto *desc = [MTLCounterSampleBufferDescriptor new];
+		desc.counterSet = timestamps;
+		desc.storageMode = MTLStorageModeShared;
+		desc.sampleCount = 10;
+		desc.label = @"pyrowave-stage-times";
+		encoder->stage_samples = [mtl newCounterSampleBufferWithDescriptor:desc error:nil];
+		if (!encoder->stage_samples)
+			return false;
+	}
+
+	encoder->stage_timing = true;
+	return true;
+}
+
+pyrowave_result pyrowave_encoder_get_stage_times(pyrowave_encoder encoder,
+                                                 pyrowave_encoder_stage_times *times)
+{
+	if (!encoder || !times)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+	*times = encoder->stage_times;
+	return PYROWAVE_SUCCESS;
 }
 
 pyrowave_result pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,

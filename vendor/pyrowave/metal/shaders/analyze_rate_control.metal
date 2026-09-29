@@ -108,6 +108,7 @@ struct Registers
     uint total_wg_count;
     uint num_blocks_aligned;
     uint block_index_shamt;
+    uint rdo_tag;
 };
 
 struct RDOperation_1
@@ -205,7 +206,10 @@ void emit_rdo_operations(thread uint& gl_SubgroupInvocationID, threadgroup spvUn
                 int block_index = (registers.block_offset_32x32 + (block32x32_index.y * registers.block_stride_32x32)) + block32x32_index.x;
                 uint subdivision = uint(block_index >> int(registers.block_index_shamt));
                 uint _221 = atomic_fetch_add_explicit((device atomic_uint*)&buckets.total_savings_per_bucket[(inclusive_bucket_index * 16u) + subdivision], saving, memory_order_relaxed);
-                RDOperation_1 _240 = RDOperation_1{ int(gl_SubgroupInvocationID), uint(block_index) | (saving << uint(16)) };
+                // LunaLux (rdo-frame-tag.patch): the table is no longer cleared every frame, so an
+                // operation carries the frame's tag above its quant level (1-15), and resolve
+                // treats one from another frame as the empty slot the clear used to leave.
+                RDOperation_1 _240 = RDOperation_1{ int(gl_SubgroupInvocationID | (registers.rdo_tag << 8u)), uint(block_index) | (saving << uint(16)) };
                 RDOperation _243;
                 _243.quant = _240.quant;
                 _243.block_offset_saving = _240.block_offset_saving;

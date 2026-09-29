@@ -2775,10 +2775,21 @@ struct spvClusteredAddDetail
     }
 };
 
+// LunaLux (quant-cluster-ops.patch): every clustered reduction in this shader is over
+// the 8 lanes of one 8x8 block, and those 8 lanes are always all active together (the
+// bounds test and the all-zero early return are both per block). So the generic
+// SPIRV-Cross helper's active-lane bookkeeping is dead weight, and a plain xor butterfly
+// does the same sum. For floats it is also the same rounding: C-12 compared the two
+// over 268M random lanes on an M1 and an M2 with zero mismatches, and the bitstream
+// hashes are unchanged.
 template<uint N, typename T>
 T spvClustered_sum(T value, uint lid)
 {
-    return spvClusteredAddDetail<N, 0>::op(value, lid);
+    static_assert(N == 8, "only the 8-lane block cluster is used here");
+    value += simd_shuffle_xor(value, ushort(1));
+    value += simd_shuffle_xor(value, ushort(2));
+    value += simd_shuffle_xor(value, ushort(4));
+    return value;
 }
 
 template<uint N, uint offset>
@@ -2847,7 +2858,11 @@ struct spvClusteredMaxDetail
 template<uint N, typename T>
 T spvClustered_max(T value, uint lid)
 {
-    return spvClusteredMaxDetail<N, 0>::op(value, lid);
+    static_assert(N == 8, "only the 8-lane block cluster is used here");
+    value = max(value, simd_shuffle_xor(value, ushort(1)));
+    value = max(value, simd_shuffle_xor(value, ushort(2)));
+    value = max(value, simd_shuffle_xor(value, ushort(4)));
+    return value;
 }
 
 struct QuantResult
@@ -3121,6 +3136,12 @@ void encode_payload(thread const int2& block_index_8x8, thread float2x4& texels,
         _629.payload_cost = _627.payload_cost;
         block_stats.stats[block_index].errors[0] = _629;
     }
+    // LunaLux (quant-cluster-ops.patch): lane q%8 keeps plane q's stats and the 8 lanes
+    // store them together after the loop, instead of lane 0 storing one per plane while
+    // the other 7 wait. Same values, same addresses.
+    uint lane7 = gl_SubgroupInvocationID & 7u;
+    QuantStats plane_stats_lo = QuantStats{ half(0.0), ushort(0) };
+    QuantStats plane_stats_hi = QuantStats{ half(0.0), ushort(0) };
     for (int q = 1; q <= msb; q++)
     {
         float2x4 param_11 = texels;
@@ -3131,14 +3152,26 @@ void encode_payload(thread const int2& block_index_8x8, thread float2x4& texels,
         QuantResult _650 = compute_quant_stats(param_11, param_12, param_13, param_14, param_15, gl_SubgroupInvocationID, registers);
         QuantResult quant_result = _650;
         float square_error = spvClustered_sum<8>(quant_result.square_error, gl_SubgroupInvocationID);
-        if ((gl_SubgroupInvocationID & 7u) == 0u)
+        if (uint(q & 7) == lane7)
         {
-            QuantStats_1 _670 = QuantStats_1{ half(fast::min(square_error, 60000.0)), ushort(short(quant_result.encode_cost_late_bits)) };
-            QuantStats _672;
-            _672.square_error = _670.square_error;
-            _672.payload_cost = _670.payload_cost;
-            block_stats.stats[block_index].errors[q] = _672;
+            QuantStats _672 = QuantStats{ half(fast::min(square_error, 60000.0)), ushort(short(quant_result.encode_cost_late_bits)) };
+            if (q < 8)
+            {
+                plane_stats_lo = _672;
+            }
+            else
+            {
+                plane_stats_hi = _672;
+            }
         }
+    }
+    if ((lane7 != 0u) && (int(lane7) <= msb))
+    {
+        block_stats.stats[block_index].errors[lane7] = plane_stats_lo;
+    }
+    if ((int(lane7) + 8) <= msb)
+    {
+        block_stats.stats[block_index].errors[lane7 + 8u] = plane_stats_hi;
     }
     float square_error_1 = spvClustered_sum<8>((dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * inv_quant_squared, gl_SubgroupInvocationID);
     if ((gl_SubgroupInvocationID & 7u) == 0u)
@@ -3316,6 +3349,7 @@ struct Registers
     uint total_wg_count;
     uint num_blocks_aligned;
     uint block_index_shamt;
+    uint rdo_tag;
 };
 
 struct RDOperation_1
@@ -3413,7 +3447,10 @@ void emit_rdo_operations(thread uint& gl_SubgroupInvocationID, threadgroup spvUn
                 int block_index = (registers.block_offset_32x32 + (block32x32_index.y * registers.block_stride_32x32)) + block32x32_index.x;
                 uint subdivision = uint(block_index >> int(registers.block_index_shamt));
                 uint _221 = atomic_fetch_add_explicit((device atomic_uint*)&buckets.total_savings_per_bucket[(inclusive_bucket_index * 16u) + subdivision], saving, memory_order_relaxed);
-                RDOperation_1 _240 = RDOperation_1{ int(gl_SubgroupInvocationID), uint(block_index) | (saving << uint(16)) };
+                // LunaLux (rdo-frame-tag.patch): the table is no longer cleared every frame, so an
+                // operation carries the frame's tag above its quant level (1-15), and resolve
+                // treats one from another frame as the empty slot the clear used to leave.
+                RDOperation_1 _240 = RDOperation_1{ int(gl_SubgroupInvocationID | (registers.rdo_tag << 8u)), uint(block_index) | (saving << uint(16)) };
                 RDOperation _243;
                 _243.quant = _240.quant;
                 _243.block_offset_saving = _240.block_offset_saving;
@@ -3650,6 +3687,7 @@ struct Registers
 {
     uint target_payload_size;
     uint num_blocks_per_subdivision;
+    uint rdo_tag;
 };
 
 struct RDOperation_1
@@ -3713,6 +3751,13 @@ kernel void pyrowave_resolve_rate_control(device Buckets& buckets [[buffer(0)]],
                 _120.quant = buckets.rdo_operations[_116].quant;
                 _120.block_offset_saving = buckets.rdo_operations[_116].block_offset_saving;
                 op = _120;
+                // LunaLux (rdo-frame-tag.patch): a slot another frame wrote is empty in this
+                // one, exactly as it was when the whole table was cleared every frame.
+                if (uint(op.quant >> 8) != registers.rdo_tag)
+                {
+                    op = RDOperation_1{ 0, 0u };
+                }
+                op.quant &= 0xff;
             }
             uint saving = extract_bits(op.block_offset_saving, uint(16), uint(16));
             uint block_offset = extract_bits(op.block_offset_saving, uint(0), uint(16));

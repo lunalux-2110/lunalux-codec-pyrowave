@@ -97,3 +97,20 @@ int32_t llp_backend_encode_dmabuf(lunalux_codec_encoder enc, const lunalux_codec
 
 	return llp_from_pyrowave(enc->error, "encode (dma-buf)", r);
 }
+
+/* C-12: stage timing is the Metal port's. Upstream's Vulkan device reports
+ * Granite's own per-dispatch figures (`report-per-dispatch-timings.patch`),
+ * which is a different measurement; nothing is wired here yet, and
+ * `src/timing.c` says so once when the switch is on. */
+bool llp_backend_encode_timing_enable(lunalux_codec_encoder enc)
+{
+	(void)enc;
+	return false;
+}
+
+bool llp_backend_encode_times(lunalux_codec_encoder enc, llp_encode_times *out)
+{
+	(void)enc;
+	(void)out;
+	return false;
+}
