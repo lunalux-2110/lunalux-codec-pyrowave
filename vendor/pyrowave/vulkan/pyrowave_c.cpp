@@ -1124,6 +1124,16 @@ pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,
 		}
 	}
 
+	// LunaLux (zero-bitstream-tail.patch): block packing never writes the leftover
+	// bytes of a block's final word, and they go out on the wire. This buffer comes
+	// from the device's allocator fresh per frame, recycled memory with whatever an
+	// earlier buffer left in it, so those bytes were a previous frame's -- the same
+	// frame encoded after a different one came out different (C-12), and old memory
+	// went into datagrams. The Metal port clears its bitstream every frame; so does
+	// this now. Encoder::encode's barrier after the DWT orders this clear before
+	// block packing, as it does its own clears.
+	cmd->fill_buffer(*queued_bitstream_gpu, 0);
+
 	auto ret = encoder->encoder.encode(*cmd, views, bitstream_buffers);
 	if (!ret)
 	{

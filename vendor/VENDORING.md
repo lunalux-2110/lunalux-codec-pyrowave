@@ -193,8 +193,8 @@ standalone (`cmake -S vendor/pyrowave/vulkan -B /tmp/pw && cmake --build
 
 ### The patches
 
-`patches/vulkan/` carries four, and all four apply cleanly to the pinned
-revisions in the order listed. Three touch `pyrowave_c.cpp` and/or
+`patches/vulkan/` carries five, and all five apply cleanly to the pinned
+revisions in the order listed. Four touch `pyrowave_c.cpp` and/or
 `pyrowave.h`; one touches a shader and has a build step behind it.
 
 **`p16-cpu-buffers.patch`** — the same gap C-01's `10bit-metal-input.patch`
@@ -248,6 +248,20 @@ memory was written into the bitstream as the unused tail of each coded block's
 final sign word. `lunalux-codec-probe determinism` fails without it on Linux
 exactly as it did on macOS before C-04: same input, same picture, three
 different wire hashes.
+
+**`zero-bitstream-tail.patch`** (C-12) — the same class of leak, one layer
+out. Block packing never writes the leftover bytes of a block's final word,
+and they go out on the wire. The Metal port clears its bitstream buffer every
+frame for that reason. The Vulkan C API allocates the GPU bitstream buffer
+fresh per encode from Granite's allocator, which recycles memory, and never
+cleared it. So those bytes were whatever an earlier buffer held. C-12's new
+`determinism` check caught it: a picture encoded after a noise frame came out
+different from the same picture encoded after itself. Three fresh encoders
+agreed, because fresh memory happened to be zero. The patch clears the buffer
+before `Encoder::encode`, whose barrier after the DWT orders the clear before
+block packing, as it does its own clears. Decoding is unchanged, since no
+decoder reads those bytes. It costs one fill of the frame's byte budget per
+frame, which is what the Metal side already paid.
 
 ### The shader that has a build step behind it
 
