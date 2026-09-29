@@ -255,9 +255,11 @@ and they go out on the wire. The Metal port clears its bitstream buffer every
 frame for that reason. The Vulkan C API allocates the GPU bitstream buffer
 fresh per encode from Granite's allocator, which recycles memory, and never
 cleared it. So those bytes were whatever an earlier buffer held. C-12's new
-`determinism` check caught it: a picture encoded after a noise frame came out
-different from the same picture encoded after itself. Three fresh encoders
-agreed, because fresh memory happened to be zero. The patch clears the buffer
+`determinism` check caught it once, on a loaded the-brain: a picture encoded
+after a noise frame came out different from the same picture encoded after
+itself. On a quiet box the same build passed 12 of 12, so it depends on which
+recycled buffer comes back, and that depends on timing. Three fresh encoders
+always agreed, because fresh memory happens to be zero. The patch clears the buffer
 before `Encoder::encode`, whose barrier after the DWT orders the clear before
 block packing, as it does its own clears. Decoding is unchanged, since no
 decoder reads those bytes. It costs one fill of the frame's byte budget per
