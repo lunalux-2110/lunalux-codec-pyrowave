@@ -63,7 +63,7 @@ struct AnalyzePush
 	uint32_t total_wg_count;
 	uint32_t num_blocks_aligned;
 	uint32_t block_index_shamt;
-	uint32_t padding;
+	uint32_t rdo_tag; // LunaLux (rdo-frame-tag.patch); was padding
 };
 static_assert(sizeof(AnalyzePush) == 48, "AnalyzePush layout mismatch.");
 
@@ -71,8 +71,21 @@ struct ResolvePush
 {
 	uint32_t target_payload_size;
 	uint32_t num_blocks_per_subdivision;
+	uint32_t rdo_tag; // LunaLux (rdo-frame-tag.patch)
 };
-static_assert(sizeof(ResolvePush) == 8, "ResolvePush layout mismatch.");
+static_assert(sizeof(ResolvePush) == 12, "ResolvePush layout mismatch.");
+
+// LunaLux (rdo-frame-tag.patch): analyze_rate_control writes each RD operation into a
+// direct-mapped (block, bucket) table and resolve_rate_control reads a slot's saving of
+// zero as "empty", so upstream cleared the whole table every frame -- 33.5 MB at 4K
+// 4:4:4, against ~8 KB of counters in front of it. Now each operation carries the
+// frame's tag above its quant level and resolve treats any other tag as empty, which is
+// what the clear gave it. The table itself is cleared only when the tag starts over:
+// on the first frame (a new buffer's contents are undefined) and when the 23-bit tag
+// wraps, once every ~39 hours at 60 fps. The bitstream is unchanged by construction.
+constexpr uint32_t RDOTagMax = (1u << 23) - 1;
+constexpr size_t RDOBucketCountersSize =
+		RDOBucketOffset + size_t(NumRDOBuckets) * BlockSpaceSubdivision * sizeof(uint32_t);
 
 struct BlockPackingPush
 {
@@ -268,6 +281,7 @@ struct pyrowave_encoder_opaque
 #endif
 
 	uint32_t sequence_count = 0;
+	uint32_t rdo_tag = 0; // LunaLux (rdo-frame-tag.patch): 1..RDOTagMax once encoding
 
 	// LunaLux (encode-stage-timing.patch): two timestamps per stage when on.
 	id<MTLCounterSampleBuffer> stage_samples;
@@ -765,6 +779,7 @@ void dispatch_analyze_rdo(pyrowave_encoder encoder, id<MTLComputeCommandEncoder>
 		push.total_wg_count = uint32_t(layout.block_count_32x32);
 		push.num_blocks_aligned = uint32_t(per_subdivision * BlockSpaceSubdivision);
 		push.block_index_shamt = floor_log2(uint32_t(per_subdivision));
+		push.rdo_tag = encoder->rdo_tag;
 
 		[enc setBytes:&push length:sizeof(push) atIndex:1];
 		[enc dispatchThreadgroups:MTLSizeMake((push.resolution[0] + 31) / 32,
@@ -791,6 +806,7 @@ void dispatch_resolve_rdo(pyrowave_encoder encoder, id<MTLComputeCommandEncoder>
 	ResolvePush push = {};
 	push.target_payload_size = uint32_t(target_size / sizeof(uint32_t));
 	push.num_blocks_per_subdivision = uint32_t(compute_block_count_per_subdivision(layout.block_count_32x32));
+	push.rdo_tag = encoder->rdo_tag;
 
 	[enc setComputePipelineState:encoder->device->resolve_pipeline];
 	[enc setBuffer:encoder->bucket_buffer offset:0 atIndex:0];
@@ -858,6 +874,9 @@ pyrowave_result encode_frame(pyrowave_encoder encoder, id<MTLTexture> const plan
 		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
 
 	encoder->sequence_count = (encoder->sequence_count + 1) & SequenceCountMask;
+	// LunaLux (rdo-frame-tag.patch)
+	encoder->rdo_tag = encoder->rdo_tag % RDOTagMax + 1;
+	const bool clear_rdo_table = encoder->rdo_tag == 1;
 
 	id<MTLCommandBuffer> cmd = [encoder->queue commandBuffer];
 	if (!cmd)
@@ -870,7 +889,11 @@ pyrowave_result encode_frame(pyrowave_encoder encoder, id<MTLTexture> const plan
 	// Accumulated into, so they have to start from zero. The rest of the payload buffer
 	// is fully overwritten by whatever is coded.
 	[blit fillBuffer:encoder->payload_data range:NSMakeRange(0, 2 * sizeof(uint32_t)) value:0];
-	[blit fillBuffer:encoder->bucket_buffer range:NSMakeRange(0, encoder->bucket_buffer.length) value:0];
+	// LunaLux (rdo-frame-tag.patch): the counters every frame, the table when the tag
+	// starts over.
+	[blit fillBuffer:encoder->bucket_buffer
+	           range:NSMakeRange(0, clear_rdo_table ? encoder->bucket_buffer.length : RDOBucketCountersSize)
+	           value:0];
 	[blit fillBuffer:encoder->quant_buffer range:NSMakeRange(0, encoder->quant_buffer.length) value:0];
 	// A block's payload rarely ends on a word boundary and the packer never writes the
 	// leftover bytes of its final word, which still go out on the wire.

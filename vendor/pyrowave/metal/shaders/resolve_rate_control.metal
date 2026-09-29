@@ -75,6 +75,7 @@ struct Registers
 {
     uint target_payload_size;
     uint num_blocks_per_subdivision;
+    uint rdo_tag;
 };
 
 struct RDOperation_1
@@ -138,6 +139,13 @@ kernel void pyrowave_resolve_rate_control(device Buckets& buckets [[buffer(0)]],
                 _120.quant = buckets.rdo_operations[_116].quant;
                 _120.block_offset_saving = buckets.rdo_operations[_116].block_offset_saving;
                 op = _120;
+                // LunaLux (rdo-frame-tag.patch): a slot another frame wrote is empty in this
+                // one, exactly as it was when the whole table was cleared every frame.
+                if (uint(op.quant >> 8) != registers.rdo_tag)
+                {
+                    op = RDOperation_1{ 0, 0u };
+                }
+                op.quant &= 0xff;
             }
             uint saving = extract_bits(op.block_offset_saving, uint(16), uint(16));
             uint block_offset = extract_bits(op.block_offset_saving, uint(0), uint(16));

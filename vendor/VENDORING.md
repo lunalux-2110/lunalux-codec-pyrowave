@@ -41,8 +41,12 @@ codecs. Granite and its two submodules are pinned separately, below.
 
 ## The patches
 
-All three live in `patches/` and all three apply cleanly to the pinned
-revision.
+All six live in `patches/`, and all six apply cleanly to the pinned
+revision in the order `scripts/vendor-pyrowave.sh` applies them (the glob's,
+alphabetical). C-12 checked that: the six applied to pristine upstream
+reproduce the committed tree byte for byte. The three C-12 added are Metal
+performance work and change no bitstream; the note under each says how that
+was shown.
 
 **`10bit-metal-input.patch`** — 46 added lines, no shader changes. The Metal
 port hardwired `R8Unorm` on its inputs while the bitstream itself is
@@ -92,6 +96,56 @@ else's process may not narrate their `stderr` about it. The patch puts those
 calls behind `PYROWAVE_BITSTREAM_QUIET`, which this build defines; upstream's
 behaviour is unchanged when it is not defined. The host reads
 `LUNALUX_CODEC_ERR_CORRUPT_PACKET` instead, and can count it.
+
+**`encode-stage-timing.patch`** (C-12) — GPU time per encode stage, off by
+default. Adds `pyrowave_encoder_set_stage_timing` and
+`pyrowave_encoder_get_stage_times` to `pyrowave_metal.h`. With timing on,
+each of the five stages (wavelet, quantise, analyse, resolve, pack) is its
+own compute pass with a timestamp at each end, because Apple GPUs sample only
+at pass boundaries; the pass boundary stands in for the barrier that was
+there. Off, the encode is the same single concurrent pass as before, and the
+command buffer's own GPU time is still reported. The plugin reads it behind
+`LUNALUX_CODEC_TIMING` (`src/timing.c`). Splitting the passes measured at
+~0.2 ms on a 4K frame on an M1, which is why it stays a measuring mode. One
+caution for whoever reads the numbers: two timed passes with no data
+dependency may overlap on the GPU, and then the stages add up to more than
+the command buffer. The real pipeline has a dependency at every boundary, so
+it does not happen there.
+
+**`quant-cluster-ops.patch`** (C-12) — the quantiser
+(`shaders/wavelet_quant.metal`, and its copy in `pyrowave_msl.h`, which is
+what the build compiles), ~12 % cheaper on an M1 at 4K with the bitstream
+unchanged. Two changes:
+- SPIRV-Cross's generic clustered reductions check which lanes are active
+  before every shuffle. Every reduction here is over the 8 lanes of one 8x8
+  block, which are always all active together, so a plain xor butterfly does
+  the same sum. For the float sum that is also the same rounding: C-12
+  compared the two over 268M random lanes on an M1 and an M2 and found no
+  difference, and the wire hashes of three 4K pictures did not move.
+- A block's per-plane statistics were stored by lane 0 alone, one plane per
+  loop iteration, with the other 7 lanes idle. Now lane q%8 keeps plane q's
+  and the 8 lanes store together after the loop. Same values, same
+  addresses.
+
+**`rdo-frame-tag.patch`** (C-12) — stops clearing 33.5 MB every frame at 4K
+4:4:4. The rate control's bucket buffer holds ~8 KB of counters and then a
+direct-mapped (block, bucket) table of RD operations. `resolve_rate_control`
+reads a slot whose saving is zero as empty, so upstream cleared the whole
+buffer every frame, about 2 GB/s of memory traffic at 60 fps. Now each
+operation carries a frame tag above its quant level (the level is 1-15), and
+resolve treats any other tag as empty, which is what the clear gave it. The
+counters are still cleared every frame. The table is cleared on the first
+frame, because a new buffer's contents are undefined, and when the 23-bit
+tag wraps, once every ~39 hours at 60 fps. Touches
+`shaders/analyze_rate_control.metal`, `shaders/resolve_rate_control.metal`,
+both of their copies in `pyrowave_msl.h`, and the push constants in
+`pyrowave_encoder.mm` (the analyse push's padding word carries the tag).
+The bitstream is unchanged by construction. `lunalux-codec-probe
+determinism` now also encodes a noise frame and then its picture on one
+encoder, and checks the picture's bytes match a second frame after itself.
+Without the tag check in resolve, the stale operations make the encode fail
+outright. The Vulkan encoder clears the same buffer every frame and is not
+changed here.
 
 ## The Vulkan tree
 

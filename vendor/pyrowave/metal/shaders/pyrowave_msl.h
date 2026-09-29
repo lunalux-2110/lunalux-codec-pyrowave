@@ -3349,6 +3349,7 @@ struct Registers
     uint total_wg_count;
     uint num_blocks_aligned;
     uint block_index_shamt;
+    uint rdo_tag;
 };
 
 struct RDOperation_1
@@ -3446,7 +3447,10 @@ void emit_rdo_operations(thread uint& gl_SubgroupInvocationID, threadgroup spvUn
                 int block_index = (registers.block_offset_32x32 + (block32x32_index.y * registers.block_stride_32x32)) + block32x32_index.x;
                 uint subdivision = uint(block_index >> int(registers.block_index_shamt));
                 uint _221 = atomic_fetch_add_explicit((device atomic_uint*)&buckets.total_savings_per_bucket[(inclusive_bucket_index * 16u) + subdivision], saving, memory_order_relaxed);
-                RDOperation_1 _240 = RDOperation_1{ int(gl_SubgroupInvocationID), uint(block_index) | (saving << uint(16)) };
+                // LunaLux (rdo-frame-tag.patch): the table is no longer cleared every frame, so an
+                // operation carries the frame's tag above its quant level (1-15), and resolve
+                // treats one from another frame as the empty slot the clear used to leave.
+                RDOperation_1 _240 = RDOperation_1{ int(gl_SubgroupInvocationID | (registers.rdo_tag << 8u)), uint(block_index) | (saving << uint(16)) };
                 RDOperation _243;
                 _243.quant = _240.quant;
                 _243.block_offset_saving = _240.block_offset_saving;
@@ -3683,6 +3687,7 @@ struct Registers
 {
     uint target_payload_size;
     uint num_blocks_per_subdivision;
+    uint rdo_tag;
 };
 
 struct RDOperation_1
@@ -3746,6 +3751,13 @@ kernel void pyrowave_resolve_rate_control(device Buckets& buckets [[buffer(0)]],
                 _120.quant = buckets.rdo_operations[_116].quant;
                 _120.block_offset_saving = buckets.rdo_operations[_116].block_offset_saving;
                 op = _120;
+                // LunaLux (rdo-frame-tag.patch): a slot another frame wrote is empty in this
+                // one, exactly as it was when the whole table was cleared every frame.
+                if (uint(op.quant >> 8) != registers.rdo_tag)
+                {
+                    op = RDOperation_1{ 0, 0u };
+                }
+                op.quant &= 0xff;
             }
             uint saving = extract_bits(op.block_offset_saving, uint(16), uint(16));
             uint block_offset = extract_bits(op.block_offset_saving, uint(0), uint(16));
