@@ -269,6 +269,12 @@ struct pyrowave_encoder_opaque
 
 	uint32_t sequence_count = 0;
 
+	// LunaLux (encode-stage-timing.patch): two timestamps per stage when on.
+	id<MTLCounterSampleBuffer> stage_samples;
+	bool stage_timing = false;
+	bool stage_samples_pending = false;
+	pyrowave_encoder_stage_times stage_times = {};
+
 	// No destructor: ARC releases every buffer, the queue and any pending command
 	// buffer, and Metal keeps whatever an in-flight encode still references alive.
 };
@@ -884,32 +890,108 @@ pyrowave_result encode_frame(pyrowave_encoder encoder, id<MTLTexture> const plan
 	// the Vulkan encoder has them. Everything between two barriers is independent -- each
 	// dispatch owns a distinct (component, level, band) region -- and a serial encoder
 	// would barrier between all ~170.
-	id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoderWithDispatchType:
-			bench_serial_dispatch() ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent];
+	//
+	// LunaLux (encode-stage-timing.patch): with stage timing on, each stage is its
+	// own pass instead, bracketed by timestamps, and the pass boundary does the
+	// barrier's job (Metal tracks the hazards between passes on these resources).
+	const MTLDispatchType dispatch_type =
+			bench_serial_dispatch() ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent;
+	const bool timed = encoder->stage_timing && encoder->stage_samples;
+	auto open_pass = [&](NSUInteger stage) -> id<MTLComputeCommandEncoder> {
+		id<MTLComputeCommandEncoder> pass;
+		if (timed)
+		{
+			auto *desc = [MTLComputePassDescriptor computePassDescriptor];
+			desc.dispatchType = dispatch_type;
+			auto *attachment = desc.sampleBufferAttachments[0];
+			attachment.sampleBuffer = encoder->stage_samples;
+			attachment.startOfEncoderSampleIndex = 2 * stage;
+			attachment.endOfEncoderSampleIndex = 2 * stage + 1;
+			pass = [cmd computeCommandEncoderWithDescriptor:desc];
+		}
+		else
+		{
+			pass = [cmd computeCommandEncoderWithDispatchType:dispatch_type];
+		}
+		pass.label = @("pyrowave encode");
+		return pass;
+	};
+	auto next_stage = [&](__strong id<MTLComputeCommandEncoder> &pass, NSUInteger stage, MTLBarrierScope scope) {
+		if (!timed)
+		{
+			stage_barrier(pass, scope);
+			return true;
+		}
+		[pass endEncoding];
+		pass = open_pass(stage);
+		return pass != nil;
+	};
+
+	id<MTLComputeCommandEncoder> enc = open_pass(0);
 	if (!enc)
 		return PYROWAVE_ERROR_GENERIC;
-	enc.label = @("pyrowave encode");
 
 	dispatch_dwt(encoder, enc, planes);
 	// The quantizer samples the coefficients the DWT just wrote.
-	stage_barrier(enc, MTLBarrierScopeTextures);
+	if (!next_stage(enc, 1, MTLBarrierScopeTextures))
+		return PYROWAVE_ERROR_GENERIC;
 	dispatch_quant(encoder, enc);
 	// Rate control analysis reads the per block statistics and payload sizes.
-	stage_barrier(enc, MTLBarrierScopeBuffers);
+	if (!next_stage(enc, 2, MTLBarrierScopeBuffers))
+		return PYROWAVE_ERROR_GENERIC;
 	dispatch_analyze_rdo(encoder, enc);
-	stage_barrier(enc, MTLBarrierScopeBuffers);
+	if (!next_stage(enc, 3, MTLBarrierScopeBuffers))
+		return PYROWAVE_ERROR_GENERIC;
 	dispatch_resolve_rdo(encoder, enc, target_size);
 	// Packing needs the quant decisions resolve just made.
-	stage_barrier(enc, MTLBarrierScopeBuffers);
+	if (!next_stage(enc, 4, MTLBarrierScopeBuffers))
+		return PYROWAVE_ERROR_GENERIC;
 	dispatch_block_packing(encoder, enc);
 
 	[enc endEncoding];
+	encoder->stage_samples_pending = timed;
 	[cmd commit];
 
 	encoder->pending = cmd;
 	encoder->have_result = true;
 
 	return PYROWAVE_SUCCESS;
+}
+
+// LunaLux (encode-stage-timing.patch): read the landed command buffer's times.
+void collect_stage_times(pyrowave_encoder encoder)
+{
+	auto &times = encoder->stage_times;
+	times = {};
+	times.command_buffer_ms = (encoder->pending.GPUEndTime - encoder->pending.GPUStartTime) * 1000.0;
+
+	if (!encoder->stage_samples_pending)
+		return;
+	encoder->stage_samples_pending = false;
+
+	constexpr NSUInteger NumSamples = 10;
+	NSData *data = [encoder->stage_samples resolveCounterRange:NSMakeRange(0, NumSamples)];
+	if (!data || data.length < NumSamples * sizeof(MTLCounterResultTimestamp))
+		return;
+
+	// Apple GPUs report these in nanoseconds.
+	auto *samples = static_cast<const MTLCounterResultTimestamp *>(data.bytes);
+	double stage_ms[5];
+	for (int i = 0; i < 5; i++)
+	{
+		uint64_t start = samples[2 * i].timestamp;
+		uint64_t end = samples[2 * i + 1].timestamp;
+		if (start == MTLCounterErrorValue || end == MTLCounterErrorValue || end < start)
+			return;
+		stage_ms[i] = double(end - start) * 1e-6;
+	}
+
+	times.wavelet_ms = stage_ms[0];
+	times.quant_ms = stage_ms[1];
+	times.analyze_ms = stage_ms[2];
+	times.resolve_ms = stage_ms[3];
+	times.pack_ms = stage_ms[4];
+	times.stages_valid = 1;
 }
 
 // Blocks until the last encode has landed, so the result buffers can be read.
@@ -929,6 +1011,9 @@ pyrowave_result wait_for_result(pyrowave_encoder encoder)
 		encoder->bench_last_gpu_ms =
 				(encoder->pending.GPUEndTime - encoder->pending.GPUStartTime) * 1000.0;
 #endif
+
+		// LunaLux (encode-stage-timing.patch)
+		collect_stage_times(encoder);
 
 		if (encoder->pending.status == MTLCommandBufferStatusError)
 		{
@@ -1171,6 +1256,52 @@ pyrowave_result pyrowave_encoder_create(const pyrowave_encoder_create_info *info
 void pyrowave_encoder_destroy(pyrowave_encoder encoder)
 {
 	delete encoder;
+}
+
+// LunaLux (encode-stage-timing.patch)
+bool pyrowave_encoder_set_stage_timing(pyrowave_encoder encoder, bool enable)
+{
+	if (!encoder)
+		return false;
+
+	encoder->stage_timing = false;
+	if (!enable)
+		return true;
+
+	if (!encoder->stage_samples)
+	{
+		id<MTLDevice> mtl = encoder->device->mtl;
+		if (![mtl supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
+			return false;
+
+		id<MTLCounterSet> timestamps = nil;
+		for (id<MTLCounterSet> set in mtl.counterSets)
+			if ([set.name isEqualToString:MTLCommonCounterSetTimestamp])
+				timestamps = set;
+		if (!timestamps)
+			return false;
+
+		auto *desc = [MTLCounterSampleBufferDescriptor new];
+		desc.counterSet = timestamps;
+		desc.storageMode = MTLStorageModeShared;
+		desc.sampleCount = 10;
+		desc.label = @"pyrowave-stage-times";
+		encoder->stage_samples = [mtl newCounterSampleBufferWithDescriptor:desc error:nil];
+		if (!encoder->stage_samples)
+			return false;
+	}
+
+	encoder->stage_timing = true;
+	return true;
+}
+
+pyrowave_result pyrowave_encoder_get_stage_times(pyrowave_encoder encoder,
+                                                 pyrowave_encoder_stage_times *times)
+{
+	if (!encoder || !times)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+	*times = encoder->stage_times;
+	return PYROWAVE_SUCCESS;
 }
 
 pyrowave_result pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,

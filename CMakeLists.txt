@@ -67,7 +67,8 @@ set(LLP_SHARED_SOURCES
 	src/errors.c
 	src/handles.c
 	src/encoder.c
-	src/decoder.c)
+	src/decoder.c
+	src/timing.c)
 
 if(LLP_BACKEND STREQUAL "metal")
 

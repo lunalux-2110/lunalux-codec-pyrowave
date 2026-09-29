@@ -247,6 +247,35 @@ PYROWAVE_PUBLIC_API pyrowave_result
 pyrowave_encoder_compute_block_active_words(pyrowave_encoder encoder,
 		int bands, uint32_t *words, size_t word_count);
 
+// LunaLux (encode-stage-timing.patch): GPU time per encode stage.
+//
+// Off by default. When on, each stage of the encode is its own compute pass with a
+// timestamp sampled at its start and end (Apple GPUs sample at pass boundaries
+// only), which costs a few pass transitions per frame, so it is a measuring mode
+// rather than something to leave on. Every stage is still the same dispatches in
+// the same order and the bitstream does not change.
+//
+// Times are for the last frame whose packets were queried, in milliseconds.
+// `command_buffer_ms` is the whole command buffer, including the buffer clears
+// before the first stage, and is filled whether or not stage timing is on.
+typedef struct pyrowave_encoder_stage_times
+{
+	double wavelet_ms;
+	double quant_ms;
+	double analyze_ms;
+	double resolve_ms;
+	double pack_ms;
+	double command_buffer_ms;
+	int stages_valid; // 0 when stage timing is off or the device cannot sample
+} pyrowave_encoder_stage_times;
+
+// Returns false if the device has no stage boundary timestamps; timing stays off.
+PYROWAVE_PUBLIC_API bool
+pyrowave_encoder_set_stage_timing(pyrowave_encoder encoder, bool enable);
+
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_encoder_get_stage_times(pyrowave_encoder encoder, pyrowave_encoder_stage_times *times);
+
 // Decoder API
 typedef struct pyrowave_decoder_create_info
 {

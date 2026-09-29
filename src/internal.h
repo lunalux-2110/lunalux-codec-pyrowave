@@ -232,6 +232,33 @@ void llp_backend_zero_surfaces(lunalux_codec_decoder dec, const lunalux_codec_fr
 
 typedef struct llp_enc_backend llp_enc_backend;
 
+/* --- encode timing (src/timing.c) --------------------------------------
+ *
+ * `LUNALUX_CODEC_TIMING=1` in the host's environment: the encode's GPU time
+ * per stage, averaged and written to stderr once a second (`=total`: the
+ * command buffer alone, with the encode left as one pass). Off unless asked
+ * for -- a plugin may not narrate someone else's stderr uninvited -- and a
+ * measuring mode rather than a product figure: the ABI has no field for it
+ * (`codec-plugin.md` is STABLE), so the host's own log carries the lines. */
+
+typedef struct llp_encode_times
+{
+	double wavelet_ms, quant_ms, analyze_ms, resolve_ms, pack_ms;
+	double command_buffer_ms;
+	bool stages_valid;
+} llp_encode_times;
+
+typedef struct llp_enc_timing
+{
+	bool on;
+	uint64_t window_start_ns;
+	unsigned frames;        /* frames with a command buffer time */
+	unsigned staged;        /* of those, frames with stage times */
+	double stage_sum[5];
+	double command_buffer_sum;
+	double command_buffer_worst;
+} llp_enc_timing;
+
 struct lunalux_codec_encoder_opaque
 {
 	lunalux_codec_config config;
@@ -259,6 +286,7 @@ struct lunalux_codec_encoder_opaque
 	bool have_frame;
 
 	llp_enc_backend *backend;
+	llp_enc_timing timing;
 
 	char error[LLP_ERR_SIZE];
 };
@@ -266,6 +294,17 @@ struct lunalux_codec_encoder_opaque
 /* Release whatever `enc->backend` holds. Must tolerate never having been
  * used: an encoder that only ever saw host planes has no backend state. */
 void llp_backend_encoder_teardown(lunalux_codec_encoder enc);
+
+/* Turn the backend's per-stage timing on; false if it cannot time stages
+ * (the command buffer total may still be reported). */
+bool llp_backend_encode_timing_enable(lunalux_codec_encoder enc);
+/* The last landed frame's times; false if there are none at all. */
+bool llp_backend_encode_times(lunalux_codec_encoder enc, llp_encode_times *out);
+
+/* src/timing.c: read the switch at create, note each landed frame. */
+void llp_timing_init(lunalux_codec_encoder enc);
+void llp_timing_note_frame(lunalux_codec_encoder enc);
+void llp_timing_finish(lunalux_codec_encoder enc);
 
 #if LLP_HAVE_DMABUF
 /* Encode one dma-buf frame (ruling 10). `src/encoder.c` has already checked
