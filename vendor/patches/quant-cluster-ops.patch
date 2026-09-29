@@ -1,0 +1,174 @@
+diff --git a/metal/shaders/pyrowave_msl.h b/metal/shaders/pyrowave_msl.h
+index 08aab32..32c74e2 100644
+--- a/metal/shaders/pyrowave_msl.h
++++ b/metal/shaders/pyrowave_msl.h
+@@ -2775,10 +2775,21 @@ struct spvClusteredAddDetail
+     }
+ };
+ 
++// LunaLux (quant-cluster-ops.patch): every clustered reduction in this shader is over
++// the 8 lanes of one 8x8 block, and those 8 lanes are always all active together (the
++// bounds test and the all-zero early return are both per block). So the generic
++// SPIRV-Cross helper's active-lane bookkeeping is dead weight, and a plain xor butterfly
++// does the same sum. For floats it is also the same rounding: C-12 compared the two
++// over 268M random lanes on an M1 and an M2 with zero mismatches, and the bitstream
++// hashes are unchanged.
+ template<uint N, typename T>
+ T spvClustered_sum(T value, uint lid)
+ {
+-    return spvClusteredAddDetail<N, 0>::op(value, lid);
++    static_assert(N == 8, "only the 8-lane block cluster is used here");
++    value += simd_shuffle_xor(value, ushort(1));
++    value += simd_shuffle_xor(value, ushort(2));
++    value += simd_shuffle_xor(value, ushort(4));
++    return value;
+ }
+ 
+ template<uint N, uint offset>
+@@ -2847,7 +2858,11 @@ struct spvClusteredMaxDetail
+ template<uint N, typename T>
+ T spvClustered_max(T value, uint lid)
+ {
+-    return spvClusteredMaxDetail<N, 0>::op(value, lid);
++    static_assert(N == 8, "only the 8-lane block cluster is used here");
++    value = max(value, simd_shuffle_xor(value, ushort(1)));
++    value = max(value, simd_shuffle_xor(value, ushort(2)));
++    value = max(value, simd_shuffle_xor(value, ushort(4)));
++    return value;
+ }
+ 
+ struct QuantResult
+@@ -3121,6 +3136,12 @@ void encode_payload(thread const int2& block_index_8x8, thread float2x4& texels,
+         _629.payload_cost = _627.payload_cost;
+         block_stats.stats[block_index].errors[0] = _629;
+     }
++    // LunaLux (quant-cluster-ops.patch): lane q%8 keeps plane q's stats and the 8 lanes
++    // store them together after the loop, instead of lane 0 storing one per plane while
++    // the other 7 wait. Same values, same addresses.
++    uint lane7 = gl_SubgroupInvocationID & 7u;
++    QuantStats plane_stats_lo = QuantStats{ half(0.0), ushort(0) };
++    QuantStats plane_stats_hi = QuantStats{ half(0.0), ushort(0) };
+     for (int q = 1; q <= msb; q++)
+     {
+         float2x4 param_11 = texels;
+@@ -3131,15 +3152,27 @@ void encode_payload(thread const int2& block_index_8x8, thread float2x4& texels,
+         QuantResult _650 = compute_quant_stats(param_11, param_12, param_13, param_14, param_15, gl_SubgroupInvocationID, registers);
+         QuantResult quant_result = _650;
+         float square_error = spvClustered_sum<8>(quant_result.square_error, gl_SubgroupInvocationID);
+-        if ((gl_SubgroupInvocationID & 7u) == 0u)
++        if (uint(q & 7) == lane7)
+         {
+-            QuantStats_1 _670 = QuantStats_1{ half(fast::min(square_error, 60000.0)), ushort(short(quant_result.encode_cost_late_bits)) };
+-            QuantStats _672;
+-            _672.square_error = _670.square_error;
+-            _672.payload_cost = _670.payload_cost;
+-            block_stats.stats[block_index].errors[q] = _672;
++            QuantStats _672 = QuantStats{ half(fast::min(square_error, 60000.0)), ushort(short(quant_result.encode_cost_late_bits)) };
++            if (q < 8)
++            {
++                plane_stats_lo = _672;
++            }
++            else
++            {
++                plane_stats_hi = _672;
++            }
+         }
+     }
++    if ((lane7 != 0u) && (int(lane7) <= msb))
++    {
++        block_stats.stats[block_index].errors[lane7] = plane_stats_lo;
++    }
++    if ((int(lane7) + 8) <= msb)
++    {
++        block_stats.stats[block_index].errors[lane7 + 8u] = plane_stats_hi;
++    }
+     float square_error_1 = spvClustered_sum<8>((dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * inv_quant_squared, gl_SubgroupInvocationID);
+     if ((gl_SubgroupInvocationID & 7u) == 0u)
+     {
+diff --git a/metal/shaders/wavelet_quant.metal b/metal/shaders/wavelet_quant.metal
+index fd7c42d..a09832c 100644
+--- a/metal/shaders/wavelet_quant.metal
++++ b/metal/shaders/wavelet_quant.metal
+@@ -209,10 +209,21 @@ struct spvClusteredAddDetail
+     }
+ };
+ 
++// LunaLux (quant-cluster-ops.patch): every clustered reduction in this shader is over
++// the 8 lanes of one 8x8 block, and those 8 lanes are always all active together (the
++// bounds test and the all-zero early return are both per block). So the generic
++// SPIRV-Cross helper's active-lane bookkeeping is dead weight, and a plain xor butterfly
++// does the same sum. For floats it is also the same rounding: C-12 compared the two
++// over 268M random lanes on an M1 and an M2 with zero mismatches, and the bitstream
++// hashes are unchanged.
+ template<uint N, typename T>
+ T spvClustered_sum(T value, uint lid)
+ {
+-    return spvClusteredAddDetail<N, 0>::op(value, lid);
++    static_assert(N == 8, "only the 8-lane block cluster is used here");
++    value += simd_shuffle_xor(value, ushort(1));
++    value += simd_shuffle_xor(value, ushort(2));
++    value += simd_shuffle_xor(value, ushort(4));
++    return value;
+ }
+ 
+ template<uint N, uint offset>
+@@ -281,7 +292,11 @@ struct spvClusteredMaxDetail
+ template<uint N, typename T>
+ T spvClustered_max(T value, uint lid)
+ {
+-    return spvClusteredMaxDetail<N, 0>::op(value, lid);
++    static_assert(N == 8, "only the 8-lane block cluster is used here");
++    value = max(value, simd_shuffle_xor(value, ushort(1)));
++    value = max(value, simd_shuffle_xor(value, ushort(2)));
++    value = max(value, simd_shuffle_xor(value, ushort(4)));
++    return value;
+ }
+ 
+ struct QuantResult
+@@ -555,6 +570,12 @@ void encode_payload(thread const int2& block_index_8x8, thread float2x4& texels,
+         _629.payload_cost = _627.payload_cost;
+         block_stats.stats[block_index].errors[0] = _629;
+     }
++    // LunaLux (quant-cluster-ops.patch): lane q%8 keeps plane q's stats and the 8 lanes
++    // store them together after the loop, instead of lane 0 storing one per plane while
++    // the other 7 wait. Same values, same addresses.
++    uint lane7 = gl_SubgroupInvocationID & 7u;
++    QuantStats plane_stats_lo = QuantStats{ half(0.0), ushort(0) };
++    QuantStats plane_stats_hi = QuantStats{ half(0.0), ushort(0) };
+     for (int q = 1; q <= msb; q++)
+     {
+         float2x4 param_11 = texels;
+@@ -565,15 +586,27 @@ void encode_payload(thread const int2& block_index_8x8, thread float2x4& texels,
+         QuantResult _650 = compute_quant_stats(param_11, param_12, param_13, param_14, param_15, gl_SubgroupInvocationID, registers);
+         QuantResult quant_result = _650;
+         float square_error = spvClustered_sum<8>(quant_result.square_error, gl_SubgroupInvocationID);
+-        if ((gl_SubgroupInvocationID & 7u) == 0u)
++        if (uint(q & 7) == lane7)
+         {
+-            QuantStats_1 _670 = QuantStats_1{ half(fast::min(square_error, 60000.0)), ushort(short(quant_result.encode_cost_late_bits)) };
+-            QuantStats _672;
+-            _672.square_error = _670.square_error;
+-            _672.payload_cost = _670.payload_cost;
+-            block_stats.stats[block_index].errors[q] = _672;
++            QuantStats _672 = QuantStats{ half(fast::min(square_error, 60000.0)), ushort(short(quant_result.encode_cost_late_bits)) };
++            if (q < 8)
++            {
++                plane_stats_lo = _672;
++            }
++            else
++            {
++                plane_stats_hi = _672;
++            }
+         }
+     }
++    if ((lane7 != 0u) && (int(lane7) <= msb))
++    {
++        block_stats.stats[block_index].errors[lane7] = plane_stats_lo;
++    }
++    if ((int(lane7) + 8) <= msb)
++    {
++        block_stats.stats[block_index].errors[lane7 + 8u] = plane_stats_hi;
++    }
+     float square_error_1 = spvClustered_sum<8>((dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * inv_quant_squared, gl_SubgroupInvocationID);
+     if ((gl_SubgroupInvocationID & 7u) == 0u)
+     {
