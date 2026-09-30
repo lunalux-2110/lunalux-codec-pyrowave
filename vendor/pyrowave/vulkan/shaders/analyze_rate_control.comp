@@ -31,6 +31,8 @@ layout(set = 0, binding = 0) buffer Buckets
 {
     uint count;
     uint consumed_payload;
+    // LunaLux (rdo-frame-tag.patch): this frame's tag, written by the encoder's clear.
+    uint rdo_tag;
     layout(offset = 64) uint total_savings_per_bucket[128 * BLOCK_SPACE_SUBDIVISION];
     RDOperation rdo_operations[];
 } buckets;
@@ -140,8 +142,11 @@ void emit_rdo_operations()
                 block32x32_index.y * registers.block_stride_32x32 + block32x32_index.x;
             uint subdivision = block_index >> registers.block_index_shamt;
             atomicAdd(buckets.total_savings_per_bucket[inclusive_bucket_index * BLOCK_SPACE_SUBDIVISION + subdivision], saving);
+            // LunaLux (rdo-frame-tag.patch): the table is no longer cleared every frame, so an
+            // operation carries the frame's tag above its quant level (1-15), and resolve
+            // treats one from another frame as the empty slot the clear used to leave.
             buckets.rdo_operations[block_index + inclusive_bucket_index * registers.num_blocks_aligned] =
-                RDOperation(int(gl_SubgroupInvocationID), block_index | (saving << 16));
+                RDOperation(int(gl_SubgroupInvocationID | (buckets.rdo_tag << 8u)), block_index | (saving << 16));
         }
     }
 }

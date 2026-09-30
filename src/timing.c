@@ -16,8 +16,11 @@
  * `codec-plugin.md` is STABLE, so this is not a product figure.
  *
  * The stage split is the backend's to provide. The Metal port times each
- * stage as its own pass (`encode-stage-timing.patch`); a backend that cannot
- * says so once and reports the command buffer alone, or nothing.
+ * stage as its own pass (`encode-stage-timing.patch`), because Apple GPUs
+ * sample time only at pass boundaries. Vulkan writes a timestamp between any
+ * two commands, so its backend reads the ones upstream already records in
+ * the one command buffer (`src/vulkan/encode.c`, C-13). A backend that
+ * cannot says so once and reports the command buffer alone, or nothing.
  *
  * `LUNALUX_CODEC_TIMING=total` reports the command buffer alone and leaves
  * the encode exactly as it runs in the product -- one pass, no timestamps.

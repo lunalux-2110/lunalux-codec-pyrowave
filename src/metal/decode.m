@@ -396,6 +396,14 @@ int32_t llp_backend_decode(lunalux_codec_decoder dec, const lunalux_codec_frame 
 	return result;
 }
 
+/* Nothing to do here: the device lock is a no-op on Metal, so there is nothing
+ * to wait outside of, and `compute_num_packets` waits as it always has. */
+int32_t llp_backend_encode_wait(lunalux_codec_encoder enc)
+{
+	(void)enc;
+	return LUNALUX_CODEC_OK;
+}
+
 /* C-12: the Metal port times each encode stage as its own pass. */
 bool llp_backend_encode_timing_enable(lunalux_codec_encoder enc)
 {

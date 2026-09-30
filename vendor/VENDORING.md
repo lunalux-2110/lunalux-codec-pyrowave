@@ -41,12 +41,13 @@ codecs. Granite and its two submodules are pinned separately, below.
 
 ## The patches
 
-All six live in `patches/`, and all six apply cleanly to the pinned
+All seven live in `patches/`, and all seven apply cleanly to the pinned
 revision in the order `scripts/vendor-pyrowave.sh` applies them (the glob's,
-alphabetical). C-12 checked that: the six applied to pristine upstream
-reproduce the committed tree byte for byte. The three C-12 added are Metal
-performance work and change no bitstream; the note under each says how that
-was shown.
+alphabetical). C-12 checked that the six it left, applied to pristine
+upstream, reproduce the committed tree byte for byte, and C-13 checked it
+again with the seventh. The three C-12 added are Metal performance work and
+change no bitstream; the note under each says how that was shown. C-13's
+fixes a buffer that was too small.
 
 **`10bit-metal-input.patch`** — 46 added lines, no shader changes. The Metal
 port hardwired `R8Unorm` on its inputs while the bitstream itself is
@@ -144,8 +145,25 @@ The bitstream is unchanged by construction. `lunalux-codec-probe
 determinism` now also encodes a noise frame and then its picture on one
 encoder, and checks the picture's bytes match a second frame after itself.
 Without the tag check in resolve, the stale operations make the encode fail
-outright. The Vulkan encoder clears the same buffer every frame and is not
-changed here.
+outright. The Vulkan patch of the same name (C-13) is the same cut for the
+Vulkan encoder.
+
+**`payload-worst-case.patch`** (C-13) — the quantizer's payload buffer is
+sized for its true worst case, in `pyrowave_encoder.mm`. Upstream sized it
+with a "worst case estimate" of 2 bytes a pixel, the same as the Vulkan
+encoder. The quantizer codes each 8x8 block with 8 threads, and each writes
+one sign byte and then one byte per bit plane: up to 15 quality planes
+(`Q_PLANES_BITS` is 4) and up to 3 more from the block's 2-bit plane code. So
+a block can take 8 x 19 = 152 bytes, and 10-bit 4:4:4 with enough entropy
+takes more than 2 bytes a pixel. The quantizer does not check its writes
+against the buffer, so at 4K a frame of 10-bit noise wrote past the end. On
+Metal, the command buffer faulted and `encode_begin` failed on every such
+frame. The buffer is now `8 + block_count_8x8 x 152` bytes: 59 MB at 4K
+4:4:4 against 16.7 MB before. Nothing changes for any picture that fitted
+before. The wire hashes of the synthetic gradient, a bench picture and a
+grained bench picture are unchanged. The noise frame now encodes to its
+budget and repeats run to run. The Vulkan patch of the same name is the same
+fix, and is where this was found.
 
 ## The Vulkan tree
 
@@ -193,9 +211,12 @@ standalone (`cmake -S vendor/pyrowave/vulkan -B /tmp/pw && cmake --build
 
 ### The patches
 
-`patches/vulkan/` carries five, and all five apply cleanly to the pinned
-revisions in the order listed. Four touch `pyrowave_c.cpp` and/or
-`pyrowave.h`; one touches a shader and has a build step behind it.
+`patches/vulkan/` carries nine, and all nine apply cleanly to the pinned
+revisions in `scripts/vendor-pyrowave.sh`'s order (the glob's, alphabetical;
+the names are chosen so that no locale's collation reorders them). C-13
+checked that they reproduce the committed tree byte for byte. Six touch
+`pyrowave_c.cpp` and/or `pyrowave.h`, two touch `pyrowave_encoder.cpp`, and
+two touch shaders and have a build step behind them.
 
 **`p16-cpu-buffers.patch`** — the same gap C-01's `10bit-metal-input.patch`
 closed on the Metal side, in the Vulkan C API's CPU-buffer entry points. They
@@ -265,21 +286,103 @@ block packing, as it does its own clears. Decoding is unchanged, since no
 decoder reads those bytes. It costs one fill of the frame's byte budget per
 frame, which is what the Metal side already paid.
 
+**`payload-worst-case.patch`** (C-13) — the quantizer's payload buffer, in
+`pyrowave_encoder.cpp`, is sized for its true worst case: `8 +
+block_count_8x8 x 152` bytes, 59 MB at 4K 4:4:4 against the 16.7 MB of
+upstream's "worst case estimate". The Metal patch of the same name gives the
+arithmetic. The quantizer's writes are not bounds-checked and the default
+device enables no robust buffer access. So at 4K a frame of 10-bit noise
+wrote past the buffer into the allocations after it, the quant and bucket
+buffers. The encode came out at 0.01-0.05 bpp against a 4 bpp budget, with
+different bytes every run. With `rdo-frame-tag.patch` the same overrun also
+overwrote the frame tag, and the rate control then threw away every
+operation. That left block packing with unquantized payload, and the GPU
+hung (NVRM Xid 109, `CTX SWITCH TIMEOUT`) and took the process's shared
+device with it. That is how this was found. With the buffer sized, the noise
+frame encodes to its budget, with the same bytes every run and the same
+bytes with and without the frame tag. Every picture that fitted before keeps
+its wire hash.
+
+**`rdo-frame-tag.patch`** (C-13) — the same cut as the Metal patch of that
+name. The Vulkan rate control stops clearing its 33.5 MB table of RD
+operations every frame at 4K 4:4:4. Each operation carries the frame's tag
+above its quant level, and resolve treats any other tag as empty and masks
+the tag off before the quant is used. The counters are cleared every frame.
+The table is cleared on the first frame (and whenever the buffer is made
+again) and when the 23-bit tag wraps. Touches `pyrowave_encoder.cpp` and
+`shaders/analyze_rate_control.comp` / `resolve_rate_control.comp`, whose
+SPIR-V is rebuilt by `scripts/vendor-spirv.py` (below).
+
+**One difference from Metal: the tag travels in the bucket buffer, not in a
+push constant.** Each program's push-constant range is part of Granite's
+serialised reflection in `slangmosh.hpp` (44 bytes for analyse, 8 for
+resolve), which `vendor-spirv.py` does not regenerate, and Granite pushes
+only the range. A wider push block would silently lose the tag. The buffer
+has 14 unused words between its two counters and the savings table at byte
+64. The encoder's per-frame clear writes the tag into the one at byte 8,
+with three fills over disjoint ranges, and both shaders read it from there.
+No binding and no push range changes.
+
+**Byte-identical, shown on the-brain.** 10 frames on one encoder, the last
+frame's wire hash, 4K 4:4:4 10-bit, at 4, 2 and 1 bpp. The pictures are the
+synthetic gradient, two bench captures and a bench capture with +/-16 codes
+of grain; at 1-2 bpp the rate control is trimming. Every hash matches `main`,
+and so does `determinism`. A 10-bit noise frame matches `main` with the
+payload buffer sized (`payload-worst-case.patch`), which is the only `main`
+it can be compared with. A scratch build with the tag's maximum set to 3
+wraps every third frame and gave the same hashes. Without its tag check,
+resolve reads the stale operations: `determinism` then fails, a picture
+after a noise frame coming out different from the same picture after itself,
+but only when the rate control has to trim the picture. At the default 6
+bpp it does not, and the check passed without the tag. So the test now runs
+at 1 bpp (`CMakeLists.txt`), on both platforms. A control build, `main`'s own two shaders through `vendor-spirv.py`, matched
+`main` on every hash, so the recompile is neutral.
+
+**`encoder-wait.patch`** (C-13) — `pyrowave_encoder_wait`, the wait that
+`pyrowave_encoder_compute_num_packets` starts with, on its own. The plugin
+holds a process-wide lock around everything that touches the shared device
+(LX-10), and `compute_num_packets` blocks until the encode's GPU work is
+done, so the lock was held for the whole of the encode's GPU time and every
+other instance's submission (on a wall that re-sends, every decode) queued
+behind it. With this call the plugin submits under the lock, waits without
+it, and takes it back to read the result, as LX-10's dma-buf decode already
+does for its own wait. It is safe outside the lock because
+`FenceHolder::wait` takes the fence's own mutex and calls only
+`vkWaitSemaphores` / `vkWaitForFences`, which need no external
+synchronisation of the device; it also records the wait, so the packet call
+after it does not wait again.
+
+**`gpu-intervals.patch`** (C-13) — the encode's GPU time per stage, for
+`LUNALUX_CODEC_TIMING` on Linux. Upstream's encoder already writes a Vulkan
+timestamp around each of its five stages in the one command buffer, and
+Granite tallies them. The patch adds an interval around the whole command
+buffer ("Encode", which includes the clears and read-back copies no stage
+covers) and `pyrowave_device_read_intervals`, which returns the tallies as
+numbers rather than the sentences `report_performance_stats` prints. So
+Vulkan needs no pass split to time stages, unlike Metal, whose GPUs sample
+time only at pass boundaries (C-12 recorded that Vulkan "cannot split
+stages", which was the Metal port's constraint). A tally lands a few frames
+late, when Granite recycles the frame context, and it is the shared
+device's, so reading with a reset clears every instance's.
+
 ### The shader that has a build step behind it
 
-`zero-sign-bank-padding.patch` is the one thing in this repository that
-breaks the no-toolchain property, and it is worth being explicit about.
+`zero-sign-bank-padding.patch` and `rdo-frame-tag.patch` are the two things
+in this repository that break the no-toolchain property, and it is worth
+being explicit about.
 
 Upstream commits `pyrowave/vulkan/shaders/slangmosh.hpp` as **pre-generated
 SPIR-V**, which is why a clean clone needs no `slangc` and no `glslang`: the
-shaders are already compiled. A patch to `block_packing.comp` therefore does
-not reach the build on its own. `scripts/vendor-spirv.py` closes that gap: it
+shaders are already compiled. A patch to a `.comp` file therefore does not
+reach the build on its own. `scripts/vendor-spirv.py` closes that gap: it
 compiles the patched shader with `glslangValidator`, appends the module to
 `spirv_bank` and rewrites the one `request_program` call that names it. The
 result is committed, so everyone who clones afterwards still needs no shader
 toolchain.
 
     scripts/vendor-spirv.py block_packing
+    scripts/vendor-spirv.py analyze_rate_control
+    scripts/vendor-spirv.py resolve_rate_control
 
 Three things a re-vendorer needs to know:
 
@@ -291,11 +394,12 @@ Three things a re-vendorer needs to know:
    finding to write down, not a file to quietly rewrite.
 2. **The module is appended, not spliced in place**, so no other shader's
    offset in the bank moves. The superseded words stay where they are, about
-   12 KB of dead weight in a 300 KB bank. That is the price of a diff that a
+   30 KB of dead weight in a 300 KB bank across the three. That is the price of a diff that a
    human can read.
 3. **The reflection bank is not regenerated and does not need to be**: it is
-   Granite's serialised descriptor layout, and zeroing a shared array changes
-   no binding. A future patch that changes a binding is not this script's
+   Granite's serialised descriptor layout, and neither patch changes a
+   binding or a push-constant range. That is why `rdo-frame-tag.patch`
+   carries its tag in a buffer rather than a push constant. A future patch that changes a binding is not this script's
    business — regenerate with upstream's own `slangmosh.sh`, which wants
    Granite's shader-compiler submodules and therefore a much larger checkout.
 
@@ -317,10 +421,11 @@ trees. It is not a chore — read this first:
    upstream took the 10-bit change, delete our patch and say so here. If
    upstream restructured around it, that is the fork-or-re-port decision ADR
    0015's amendment named, and it wants an architect, not a fixup.
-2. **Re-run `scripts/vendor-spirv.py block_packing`.** A fresh Vulkan tree
-   has upstream's SPIR-V in it, which does not carry the sign-bank fix. Skip
-   this and `lunalux-codec-probe determinism` fails on Linux — which is the
-   good outcome, because the bad one is not noticing.
+2. **Re-run `scripts/vendor-spirv.py` for `block_packing`,
+   `analyze_rate_control` and `resolve_rate_control`.** A fresh Vulkan tree
+   has upstream's SPIR-V in it, which carries neither the sign-bank fix nor
+   the frame tag. Skip this and `lunalux-codec-probe determinism` fails on
+   Linux, which is the good outcome; the bad one is not noticing.
 3. **Re-run `scripts/build.sh` on both platforms.** The golden test compares
    the decoded picture for a fixed input against `tests/golden-metal.txt` or
    `tests/golden-vulkan.txt` — one per backend, because a known answer is a

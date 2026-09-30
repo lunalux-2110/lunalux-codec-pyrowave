@@ -1,0 +1,25 @@
+diff --git a/metal/pyrowave_encoder.mm b/metal/pyrowave_encoder.mm
+index 16472a8..4c8b7de 100644
+--- a/metal/pyrowave_encoder.mm
++++ b/metal/pyrowave_encoder.mm
+@@ -429,10 +429,17 @@ bool create_encode_buffers(pyrowave_encoder encoder)
+ 		  size_t(layout.block_count_8x8) * sizeof(BlockStatsBlock), "pyrowave-block-stats" },
+ 		{ &encoder->meta_buffer,
+ 		  size_t(layout.block_count_8x8) * sizeof(BlockMeta), "pyrowave-block-meta" },
+-		// Worst case estimate, same as the Vulkan encoder's. The first two words are
+-		// allocation counters and the coefficient payload starts at byte 8.
++		// The first two words are allocation counters and the coefficient payload starts
++		// at byte 8.
++		//
++		// LunaLux (payload-worst-case.patch): the true worst case rather than the Vulkan
++		// encoder's estimate of 2 bytes a pixel. Each 8x8 block is quantized by 8 threads,
++		// and each writes one sign byte and then one byte per bit plane: up to 15 quality
++		// planes (Q_PLANES_BITS) and 3 more from its 2-bit plane code. High-entropy 10-bit
++		// 4:4:4 exceeds the estimate, the quantizer's writes are not bounds-checked, and
++		// at 4K the command buffer faulted and every such frame was lost (C-13).
+ 		{ &encoder->payload_data,
+-		  size_t(layout.aligned_width) * size_t(layout.aligned_height) * 2, "pyrowave-payload" },
++		  8 + size_t(layout.block_count_8x8) * 8 * (1 + 15 + 3), "pyrowave-payload" },
+ 		{ &encoder->quant_buffer,
+ 		  size_t(layout.block_count_32x32) * sizeof(uint32_t), "pyrowave-quant" },
+ 		{ &encoder->bucket_buffer, bucket_buffer_size(layout), "pyrowave-buckets" },

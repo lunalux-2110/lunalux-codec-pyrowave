@@ -177,6 +177,17 @@ PYROWAVE_PUBLIC_API pyrowave_result pyrowave_create_device_by_compat(
 PYROWAVE_PUBLIC_API void
 pyrowave_device_report_performance_stats(pyrowave_device device, pyrowave_message_cb cb, void *userdata, bool reset);
 
+// LunaLux (gpu-intervals.patch): the same timestamps as numbers rather than
+// sentences. One callback per named interval the device has timed since the last
+// reset, with its mean GPU milliseconds per dispatch. The encoder times "DWT",
+// "Quant", "Analyze", "Resolve" and "Packing", and "Encode" around its whole
+// command buffer. A result arrives a few frames late, when the device recycles the
+// frame context it was recorded in. The device is shared, so the tally is every
+// encoder's and decoder's on it, and a reset clears it for all of them.
+typedef void (*pyrowave_interval_cb)(void *userdata, const char *name, double ms_per_dispatch);
+PYROWAVE_PUBLIC_API void
+pyrowave_device_read_intervals(pyrowave_device device, pyrowave_interval_cb cb, void *userdata, bool reset);
+
 // Out pointers can be NULL, in which case nothing is written to them.
 PYROWAVE_PUBLIC_API void pyrowave_device_get_vk_device_handles(
 	pyrowave_device device,
@@ -481,6 +492,14 @@ pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,
 PYROWAVE_PUBLIC_API pyrowave_result
 pyrowave_encoder_encode_cpu_synchronous(pyrowave_encoder encoder, const pyrowave_cpu_buffer *buffers,
                                         const pyrowave_rate_control *rate_control);
+
+// LunaLux (encoder-wait.patch): block until the last encode's GPU work has
+// finished, and do nothing else. The packet calls below make this same wait
+// first and then read the result back. An embedder that serialises every call
+// into a shared device can make this one outside that serialisation, since it
+// waits on this encoder's own fence and touches nothing the device shares.
+// The encoder's own calls still must not overlap it.
+PYROWAVE_PUBLIC_API pyrowave_result pyrowave_encoder_wait(pyrowave_encoder encoder);
 
 // Can only be called after a successful encoding operation and result is only valid for that particular frame.
 // Computes the number of network packets required if each packet can consume a provided number of bytes.
