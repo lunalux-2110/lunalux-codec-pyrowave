@@ -1,0 +1,21 @@
+diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
+index 1f84184..850ab10 100644
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -191,8 +191,14 @@ void Encoder::Impl::init_block_meta()
+ 	meta_buffer = device->create_buffer(info);
+ 	device->set_name(*meta_buffer, "meta-buffer");
+ 
+-	// Worst case estimate.
+-	info.size = aligned_width * aligned_height * 2;
++	// LunaLux (payload-worst-case.patch): the true worst case rather than an estimate.
++	// Each 8x8 block is quantized by 8 threads, and each writes one sign byte and then
++	// one byte per bit plane: up to 15 quality planes (Q_PLANES_BITS) and 3 more from
++	// its 2-bit plane code. The estimate this replaced, 2 bytes a pixel, is exceeded by
++	// high-entropy 10-bit 4:4:4, and the quantizer's writes are not bounds-checked: at
++	// 4K it wrote past this buffer into the quant and bucket buffers (C-13), turning a
++	// noise frame into ~0.02 bpp of corrupted output. The first 8 bytes are counters.
++	info.size = 8 + VkDeviceSize(block_count_8x8) * 8 * (1 + 15 + 3);
+ 	payload_data = device->create_buffer(info);
+ 	device->set_name(*payload_data, "payload-data");
+ 

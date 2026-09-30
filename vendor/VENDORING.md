@@ -41,12 +41,13 @@ codecs. Granite and its two submodules are pinned separately, below.
 
 ## The patches
 
-All six live in `patches/`, and all six apply cleanly to the pinned
+All seven live in `patches/`, and all seven apply cleanly to the pinned
 revision in the order `scripts/vendor-pyrowave.sh` applies them (the glob's,
-alphabetical). C-12 checked that: the six applied to pristine upstream
-reproduce the committed tree byte for byte. The three C-12 added are Metal
-performance work and change no bitstream; the note under each says how that
-was shown.
+alphabetical). C-12 checked that the six it left, applied to pristine
+upstream, reproduce the committed tree byte for byte, and C-13 checked it
+again with the seventh. The three C-12 added are Metal performance work and
+change no bitstream; the note under each says how that was shown. C-13's
+fixes a buffer that was too small.
 
 **`10bit-metal-input.patch`** — 46 added lines, no shader changes. The Metal
 port hardwired `R8Unorm` on its inputs while the bitstream itself is
@@ -147,6 +148,23 @@ Without the tag check in resolve, the stale operations make the encode fail
 outright. The Vulkan encoder clears the same buffer every frame and is not
 changed here.
 
+**`payload-worst-case.patch`** (C-13) — the quantizer's payload buffer is
+sized for its true worst case, in `pyrowave_encoder.mm`. Upstream sized it
+with a "worst case estimate" of 2 bytes a pixel, the same as the Vulkan
+encoder. The quantizer codes each 8x8 block with 8 threads, and each writes
+one sign byte and then one byte per bit plane: up to 15 quality planes
+(`Q_PLANES_BITS` is 4) and up to 3 more from the block's 2-bit plane code. So
+a block can take 8 x 19 = 152 bytes, and 10-bit 4:4:4 with enough entropy
+takes more than 2 bytes a pixel. The quantizer does not check its writes
+against the buffer, so at 4K a frame of 10-bit noise wrote past the end. On
+Metal, the command buffer faulted and `encode_begin` failed on every such
+frame. The buffer is now `8 + block_count_8x8 x 152` bytes: 59 MB at 4K
+4:4:4 against 16.7 MB before. Nothing changes for any picture that fitted
+before. The wire hashes of the synthetic gradient, a bench picture and a
+grained bench picture are unchanged. The noise frame now encodes to its
+budget and repeats run to run. The Vulkan patch of the same name is the same
+fix, and is where this was found.
+
 ## The Vulkan tree
 
 ADR 0028 makes upstream's **Vulkan** implementation the reference, and section
@@ -193,9 +211,11 @@ standalone (`cmake -S vendor/pyrowave/vulkan -B /tmp/pw && cmake --build
 
 ### The patches
 
-`patches/vulkan/` carries five, and all five apply cleanly to the pinned
-revisions in the order listed. Four touch `pyrowave_c.cpp` and/or
-`pyrowave.h`; one touches a shader and has a build step behind it.
+`patches/vulkan/` carries six, and all six apply cleanly to the pinned
+revisions in `scripts/vendor-pyrowave.sh`'s order (the glob's, alphabetical).
+Four touch `pyrowave_c.cpp` and/or `pyrowave.h`, one touches
+`pyrowave_encoder.cpp`, and one touches a shader and has a build step behind
+it.
 
 **`p16-cpu-buffers.patch`** — the same gap C-01's `10bit-metal-input.patch`
 closed on the Metal side, in the Vulkan C API's CPU-buffer entry points. They
@@ -264,6 +284,23 @@ before `Encoder::encode`, whose barrier after the DWT orders the clear before
 block packing, as it does its own clears. Decoding is unchanged, since no
 decoder reads those bytes. It costs one fill of the frame's byte budget per
 frame, which is what the Metal side already paid.
+
+**`payload-worst-case.patch`** (C-13) — the quantizer's payload buffer, in
+`pyrowave_encoder.cpp`, is sized for its true worst case: `8 +
+block_count_8x8 x 152` bytes, 59 MB at 4K 4:4:4 against the 16.7 MB of
+upstream's "worst case estimate". The Metal patch of the same name gives the
+arithmetic. The quantizer's writes are not bounds-checked and the default
+device enables no robust buffer access. So at 4K a frame of 10-bit noise
+wrote past the buffer into the allocations after it, the quant and bucket
+buffers. The encode came out at 0.01-0.05 bpp against a 4 bpp budget, with
+different bytes every run. With `rdo-frame-tag.patch` the same overrun also
+overwrote the frame tag, and the rate control then threw away every
+operation. That left block packing with unquantized payload, and the GPU
+hung (NVRM Xid 109, `CTX SWITCH TIMEOUT`) and took the process's shared
+device with it. That is how this was found. With the buffer sized, the noise
+frame encodes to its budget, with the same bytes every run and the same
+bytes with and without the frame tag. Every picture that fitted before keeps
+its wire hash.
 
 ### The shader that has a build step behind it
 
