@@ -73,6 +73,28 @@ llp_device *llp_device_acquire(char *why, size_t why_size);
 void llp_device_release(llp_device *device);
 pyrowave_device llp_device_pw(const llp_device *device);
 
+/* **One thread at a time on the shared device** (LX-10).
+ *
+ * Every instance in the process shares one device, and on Vulkan that is
+ * upstream's default device: a Granite device built with one thread index,
+ * so every thread that records a command buffer, creates or frees an image,
+ * or submits, does it through the same command pool and the same deferred-
+ * deletion lists. Upstream says its entry points "are not thread safe.
+ * Application must ensure synchronization" -- and the ABI promises the host
+ * that two instances may be driven from two threads at once (the host's own
+ * lock covers create and destroy only). The-brain crashed the heap on the
+ * first frames of a wall receiving four 4K PyroWave streams (glibc "double
+ * free or corruption", SIGSEGV), and on two once the engine gave each
+ * decoder a thread of its own.
+ *
+ * So everything that touches the device holds this, and the one thing that
+ * waits long without touching it -- a decode's CPU wait on its own release
+ * timeline -- does not, so many decoders' GPU work still overlaps. Recursive,
+ * so an entry point that takes it may call another that does. On Metal it
+ * does nothing: a Metal device and its queues are thread safe. */
+void llp_device_use_begin(void);
+void llp_device_use_end(void);
+
 /* --- errors (src/errors.c, and each backend's own) --------------------- */
 
 #define LLP_ERR_SIZE 256

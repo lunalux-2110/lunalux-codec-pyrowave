@@ -23,6 +23,16 @@ typedef struct box
 } box;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* See `src/internal.h`: a Metal device and its queues are thread safe, so
+ * there is nothing to serialise here. */
+void llp_device_use_begin(void)
+{
+}
+
+void llp_device_use_end(void)
+{
+}
 static box *g_box;
 
 /* PyroWave's message callback prints to stderr by default; a plugin that

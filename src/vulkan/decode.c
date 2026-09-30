@@ -68,8 +68,26 @@ void llp_backend_decoder_teardown(lunalux_codec_decoder dec)
 	dec->backend = NULL;
 }
 
-/* Decode into the host's own dma-buf planes. */
+/* Decode into the host's own dma-buf planes.
+ *
+ * Holds the device lock (`llp_device_use_begin`) for everything that touches
+ * the shared device -- the import, the submission, the unbind -- and lets go
+ * of it for the wait in between, which is on this decoder's own timeline. That
+ * wait is where a 4K decode spends its milliseconds; held, it would queue
+ * every other decoder in the process behind this one's GPU work (LX-10). */
+static int32_t decode_to_dmabuf_locked(lunalux_codec_decoder dec,
+                                       const lunalux_codec_frame *frame_out);
+
 static int32_t decode_to_dmabuf(lunalux_codec_decoder dec, const lunalux_codec_frame *frame_out)
+{
+	llp_device_use_begin();
+	const int32_t result = decode_to_dmabuf_locked(dec, frame_out);
+	llp_device_use_end();
+	return result;
+}
+
+static int32_t decode_to_dmabuf_locked(lunalux_codec_decoder dec,
+                                       const lunalux_codec_frame *frame_out)
 {
 	if (!dec->backend)
 	{
@@ -117,8 +135,13 @@ static int32_t decode_to_dmabuf(lunalux_codec_decoder dec, const lunalux_codec_f
 
 	int32_t result = llp_from_pyrowave(dec->error, "decode (dma-buf)", r);
 
-	if (result == LUNALUX_CODEC_OK &&
-	    !llp_dmabuf_await_completion(&binding, dec->error, LLP_ERR_SIZE))
+	/* The caller holds the lock exactly once (it is recursive, and nothing
+	 * above `decode_to_dmabuf` takes it), so this lets the device go. */
+	llp_device_use_end();
+	const bool landed =
+		result != LUNALUX_CODEC_OK || llp_dmabuf_await_completion(&binding, dec->error, LLP_ERR_SIZE);
+	llp_device_use_begin();
+	if (!landed)
 		result = LUNALUX_CODEC_ERR_BACKEND;
 
 	pyrowave_sync_object fence = NULL;
@@ -201,8 +224,12 @@ int32_t llp_backend_decode(lunalux_codec_decoder dec, const lunalux_codec_frame 
 		cpu.plane_size_in_bytes[i] = bytes;
 	}
 
+	/* Upstream's synchronous copy-back waits inside, so this one holds the
+	 * device lock throughout; it is not the receive path at 4K. */
 	pyrowave_clear_last_log_message();
+	llp_device_use_begin();
 	pyrowave_result r = pyrowave_decoder_decode_cpu_buffer_synchronous(dec->pw, &cpu);
+	llp_device_use_end();
 	if (r != PYROWAVE_SUCCESS)
 	{
 		/* The host's frame may have been partly written, or not written at

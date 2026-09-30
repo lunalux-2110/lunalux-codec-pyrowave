@@ -35,6 +35,31 @@ typedef struct box
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static box *g_box;
 
+/* See `llp_device_use_begin` in `src/internal.h`. Separate from `g_lock`,
+ * which only guards the refcount. */
+static pthread_mutex_t g_use;
+static pthread_once_t g_use_once = PTHREAD_ONCE_INIT;
+
+static void use_init(void)
+{
+	pthread_mutexattr_t attr;
+	pthread_mutexattr_init(&attr);
+	pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+	pthread_mutex_init(&g_use, &attr);
+	pthread_mutexattr_destroy(&attr);
+}
+
+void llp_device_use_begin(void)
+{
+	pthread_once(&g_use_once, use_init);
+	pthread_mutex_lock(&g_use);
+}
+
+void llp_device_use_end(void)
+{
+	pthread_mutex_unlock(&g_use);
+}
+
 /* The GPU timestamp report, opt in.
  *
  * **Why this exists at all.** ADR 0028's numbers and C-09's findings are all

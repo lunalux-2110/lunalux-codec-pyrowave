@@ -62,7 +62,9 @@ lunalux_codec_encoder llp_encoder_create(const lunalux_codec_config *config)
 		.chroma = llp_pw_chroma(config->chroma),
 	};
 
+	llp_device_use_begin();
 	pyrowave_result r = pyrowave_encoder_create(&info, &enc->pw);
+	llp_device_use_end();
 	if (r != PYROWAVE_SUCCESS)
 	{
 		llp_from_pyrowave(create_error, "pyrowave_encoder_create", r);
@@ -82,7 +84,9 @@ lunalux_codec_encoder llp_encoder_create(const lunalux_codec_config *config)
 	{
 		llp_set_error(create_error, "out of memory allocating a %zu byte bitstream buffer",
 		              enc->bitstream_capacity);
+		llp_device_use_begin();
 		pyrowave_encoder_destroy(enc->pw);
+		llp_device_use_end();
 		llp_device_release(enc->device);
 		free(enc);
 		return NULL;
@@ -94,7 +98,9 @@ lunalux_codec_encoder llp_encoder_create(const lunalux_codec_config *config)
 	{
 		llp_set_error(create_error, "out of memory registering the encoder handle");
 		free(enc->bitstream);
+		llp_device_use_begin();
 		pyrowave_encoder_destroy(enc->pw);
+		llp_device_use_end();
 		llp_device_release(enc->device);
 		free(enc);
 		return NULL;
@@ -114,9 +120,11 @@ void llp_encoder_destroy(lunalux_codec_encoder encoder)
 	 * in `pyrowave_encoder_destroy`, and the backend half may be holding
 	 * objects -- an imported image, an acquire semaphore -- that a pending
 	 * submission still references. Idle, then free. */
+	llp_device_use_begin();
 	llp_timing_finish(encoder);
 	pyrowave_encoder_destroy(encoder->pw);
 	llp_backend_encoder_teardown(encoder);
+	llp_device_use_end();
 
 	llp_device_release(encoder->device);
 	for (int i = 0; i < 3; i++)
@@ -347,21 +355,11 @@ static int32_t submit_frame(lunalux_codec_encoder enc, const lunalux_codec_frame
 	return llp_from_pyrowave(enc->error, "encode (host planes)", r);
 }
 
-int32_t llp_encode_begin(lunalux_codec_encoder encoder, const lunalux_codec_frame *frame)
+/* `llp_encode_begin` past its argument checks: everything that submits to,
+ * waits on or reads back from the shared device, under its lock
+ * (`llp_device_use_begin`). */
+static int32_t begin_on_device(lunalux_codec_encoder encoder, const lunalux_codec_frame *frame)
 {
-	if (!llp_handle_valid(encoder, LLP_KIND_ENCODER))
-		return LUNALUX_CODEC_ERR_BAD_HANDLE;
-
-	encoder->error[0] = '\0';
-	encoder->have_frame = false;
-	encoder->packet_count = 0;
-
-	if (!frame)
-	{
-		llp_set_error(encoder->error, "frame is null");
-		return LUNALUX_CODEC_ERR_NULL_ARG;
-	}
-
 	lunalux_codec_result staged = submit_frame(encoder, frame);
 	if (staged != LUNALUX_CODEC_OK)
 		return staged;
@@ -393,6 +391,27 @@ int32_t llp_encode_begin(lunalux_codec_encoder encoder, const lunalux_codec_fram
 	/* `count` is the ceiling packetize was sized against; `written` is what it
 	 * actually produced, and that is what the host must pace and take. */
 	return (int32_t)written;
+}
+
+int32_t llp_encode_begin(lunalux_codec_encoder encoder, const lunalux_codec_frame *frame)
+{
+	if (!llp_handle_valid(encoder, LLP_KIND_ENCODER))
+		return LUNALUX_CODEC_ERR_BAD_HANDLE;
+
+	encoder->error[0] = '\0';
+	encoder->have_frame = false;
+	encoder->packet_count = 0;
+
+	if (!frame)
+	{
+		llp_set_error(encoder->error, "frame is null");
+		return LUNALUX_CODEC_ERR_NULL_ARG;
+	}
+
+	llp_device_use_begin();
+	const int32_t begun = begin_on_device(encoder, frame);
+	llp_device_use_end();
+	return begun;
 }
 
 int32_t llp_encode_take(lunalux_codec_encoder encoder, uint32_t index,
