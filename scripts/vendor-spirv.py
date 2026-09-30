@@ -6,12 +6,13 @@ pre-generated SPIR-V, which is the reason this repo needs no shader
 toolchain to build: there is no `slangc` step to reproduce, and a clean
 clone compiles with nothing but a C++ compiler.
 
-`vendor/patches/vulkan/zero-sign-bank-padding.patch` is the one thing that
-breaks that arrangement. It changes a shader -- it has to, because the
-defect is in a shader -- and a change to `block_packing.comp` does not reach
-the build unless the SPIR-V is regenerated. So this script exists: run it
-once after applying that patch, commit the result, and the no-toolchain
-property is restored for everyone who clones afterwards.
+`vendor/patches/vulkan/zero-sign-bank-padding.patch` and
+`rdo-frame-tag.patch` break that arrangement. They change shaders -- they
+have to, because what they change is in a shader -- and a change to a
+`.comp` file does not reach the build unless the SPIR-V is regenerated. So
+this script exists: run it once per patched shader after applying the
+patches, commit the result, and the no-toolchain property is restored for
+everyone who clones afterwards.
 
 What it does, and what it deliberately does NOT do:
 
@@ -24,9 +25,11 @@ What it does, and what it deliberately does NOT do:
 
   - It does NOT regenerate the reflection bank, and does not need to: that
     is Granite's serialised resource layout -- descriptor bindings, push
-    constant range, specialisation constants -- and zeroing a shared array
-    changes none of them. If a future patch changes a binding, this script
-    is not the tool for it; regenerate with upstream's own `slangmosh.sh`.
+    constant range, specialisation constants -- and neither patch changes
+    any of them. (That is why the frame tag travels in a buffer rather than
+    a push constant.) If a future patch changes a binding or a push range,
+    this script is not the tool for it; regenerate with upstream's own
+    `slangmosh.sh`.
 
   - It does NOT run as part of the build. `vendor/` is committed and a clean
     clone builds with no network and no shader compiler.
@@ -34,6 +37,8 @@ What it does, and what it deliberately does NOT do:
 Usage:
 
     scripts/vendor-spirv.py block_packing
+    scripts/vendor-spirv.py analyze_rate_control
+    scripts/vendor-spirv.py resolve_rate_control
 
 Needs `glslangValidator` on PATH (Ubuntu: glslang-tools). Record the version
 it was run with in vendor/VENDORING.md -- SPIR-V from two glslang versions is

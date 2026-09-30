@@ -18,6 +18,24 @@ static constexpr int BlockSpaceSubdivision = 16;
 static constexpr int NumRDOBuckets = 128;
 static constexpr int RDOBucketOffset = 64;
 
+// LunaLux (rdo-frame-tag.patch): analyze_rate_control writes each RD operation into a
+// direct-mapped (block, bucket) table and resolve_rate_control reads a slot's saving of
+// zero as "empty", so upstream cleared the whole bucket buffer every frame -- 33.5 MB at
+// 4K 4:4:4, against ~8 KB of counters in front of the table. Now each operation carries
+// the frame's tag above its quant level and resolve treats any other tag as empty, which
+// is what the clear gave it. The table itself is cleared only when the tag starts over:
+// on the first frame (a new buffer's contents are undefined) and when the 23-bit tag
+// wraps, once every ~39 hours at 60 fps. The bitstream is unchanged by construction.
+//
+// The tag travels in the buffer's header, in a word between the counters and the
+// savings table that nothing else uses, rather than in a push constant as on Metal:
+// the push constant ranges are Granite's serialised reflection in slangmosh.hpp, which
+// scripts/vendor-spirv.py does not regenerate, and a push past the range is dropped.
+static constexpr uint32_t RDOTagMax = (1u << 23) - 1;
+static constexpr VkDeviceSize RDOTagOffset = 2 * sizeof(uint32_t);
+static constexpr VkDeviceSize RDOBucketCountersSize =
+		RDOBucketOffset + VkDeviceSize(NumRDOBuckets) * BlockSpaceSubdivision * sizeof(uint32_t);
+
 static int compute_block_count_per_subdivision(int num_blocks)
 {
 	int per_subdivision = align(num_blocks, BlockSpaceSubdivision) / BlockSpaceSubdivision;
@@ -83,6 +101,7 @@ struct Encoder::Impl final : public WaveletBuffers
 	bool analyze_rdo(CommandBuffer &cmd);
 	bool resolve_rdo(CommandBuffer &cmd, size_t target_payload_size);
 	bool block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
+	void clear_rdo_buckets(CommandBuffer &cmd); // LunaLux (rdo-frame-tag.patch)
 
 	float get_noise_power_normalized_quant_resolution(int level, int component, int band) const;
 	float get_quant_resolution(int level, int component, int band) const;
@@ -106,6 +125,7 @@ struct Encoder::Impl final : public WaveletBuffers
 	void compute_block_active_words(int bands, uint32_t *words, size_t word_count, const void *mapped_meta) const;
 
 	uint32_t sequence_count = 0;
+	uint32_t rdo_tag = 0; // LunaLux (rdo-frame-tag.patch): 1..RDOTagMax once encoding
 };
 
 float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, int band) const
@@ -212,6 +232,21 @@ void Encoder::Impl::init_block_meta()
 	             BlockSpaceSubdivision * sizeof(RDOperation);
 	bucket_buffer = device->create_buffer(info);
 	device->set_name(*bucket_buffer, "bucket-buffer");
+	rdo_tag = 0; // LunaLux (rdo-frame-tag.patch): a new table is cleared before first use
+}
+
+// LunaLux (rdo-frame-tag.patch): the counters every frame, the table when the tag starts
+// over. Three fills over disjoint ranges, so they need no barrier between them.
+void Encoder::Impl::clear_rdo_buckets(CommandBuffer &cmd)
+{
+	rdo_tag = rdo_tag % RDOTagMax + 1;
+	const bool clear_table = rdo_tag == 1;
+	const VkDeviceSize after_tag = RDOTagOffset + sizeof(uint32_t);
+	const VkDeviceSize end = clear_table ? bucket_buffer->get_create_info().size : RDOBucketCountersSize;
+
+	cmd.fill_buffer(*bucket_buffer, 0, 0, RDOTagOffset);
+	cmd.fill_buffer(*bucket_buffer, rdo_tag, RDOTagOffset, sizeof(uint32_t));
+	cmd.fill_buffer(*bucket_buffer, 0, after_tag, end - after_tag);
 }
 
 bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
@@ -1184,7 +1219,7 @@ bool Encoder::Impl::encode_pre_transformed(
 		Vulkan::CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
 {
 	cmd.fill_buffer(*payload_data, 0, 0, 2 * sizeof(uint32_t));
-	cmd.fill_buffer(*bucket_buffer, 0);
+	clear_rdo_buckets(cmd); // LunaLux (rdo-frame-tag.patch): was the whole bucket buffer
 	cmd.fill_buffer(*quant_buffer, 0);
 
 	// Don't need to read the payload offset counter until quantizer.
@@ -1211,7 +1246,7 @@ bool Encoder::Impl::encode(CommandBuffer &cmd, const ViewBuffers &views, const B
 	}
 
 	cmd.fill_buffer(*payload_data, 0, 0, 2 * sizeof(uint32_t));
-	cmd.fill_buffer(*bucket_buffer, 0);
+	clear_rdo_buckets(cmd); // LunaLux (rdo-frame-tag.patch): was the whole bucket buffer
 	cmd.fill_buffer(*quant_buffer, 0);
 
 	cmd.enable_subgroup_size_control(true);

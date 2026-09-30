@@ -20,6 +20,8 @@ const int BLOCK_SPACE_SUBDIVISION = 16;
 layout(set = 0, binding = 0) readonly buffer Buckets
 {
     layout(offset = 4) int consumed_payload;
+    // LunaLux (rdo-frame-tag.patch): this frame's tag, written by the encoder's clear.
+    layout(offset = 8) uint rdo_tag;
     layout(offset = 64) int total_savings_per_bucket[128 * BLOCK_SPACE_SUBDIVISION];
     RDOperation rdo_operations[];
 } buckets;
@@ -64,7 +66,14 @@ void main()
     {
         RDOperation op = RDOperation(0, 0);
         if (i + gl_SubgroupInvocationID < registers.num_blocks_per_subdivision)
+        {
             op = buckets.rdo_operations[gl_WorkGroupID.x * registers.num_blocks_per_subdivision + i + gl_SubgroupInvocationID];
+            // LunaLux (rdo-frame-tag.patch): a slot another frame wrote is empty in this
+            // one, exactly as it was when the whole table was cleared every frame.
+            if ((uint(op.quant) >> 8) != buckets.rdo_tag)
+                op = RDOperation(0, 0);
+            op.quant &= 0xff;
+        }
 
         uint saving = bitfieldExtract(op.block_offset_saving, 16, 16);
         uint block_offset = bitfieldExtract(op.block_offset_saving, 0, 16);

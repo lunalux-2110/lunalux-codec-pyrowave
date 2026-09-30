@@ -350,9 +350,14 @@ endif()
 # ADR 0026's consequence, asserted: every byte `encode_take` returns is
 # bitstream or zero, so the same frame encodes to the same wire bytes. This
 # test fails without vendor/patches/zero-sign-bank-padding.patch.
+#
+# At 1 bpp, because the rate control has to trim this picture there (C-13):
+# the frame-after-noise check only reads the rate control's table when the
+# picture is over its budget, and at the default 6 bpp it is not, so a
+# resolve that read another frame's operations passed. At 1 bpp that fails.
 add_test(NAME determinism
 	COMMAND lunalux-codec-probe --plugin ${PLUGIN_PATH} determinism
-	        --width 1280 --height 720 --depth 10)
+	        --width 1280 --height 720 --depth 10 --bpp 1000)
 
 foreach(t describe landmines roundtrip-1080p-10bit-444 roundtrip-host-planes
           roundtrip-8bit-420 loss golden chroma422-path determinism)
