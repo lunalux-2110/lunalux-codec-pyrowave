@@ -364,6 +364,18 @@ static int32_t begin_on_device(lunalux_codec_encoder encoder, const lunalux_code
 	if (staged != LUNALUX_CODEC_OK)
 		return staged;
 
+	/* The GPU wait, without the device lock (C-13). The frame is submitted;
+	 * holding the lock while it runs would queue every other instance's
+	 * submission -- on a box that re-sends and receives, every decode --
+	 * behind this encode's GPU time. `llp_encode_begin` holds the lock exactly
+	 * once (it is recursive, and nothing above it takes it), so this lets the
+	 * device go, as the dma-buf decode does for its own wait. */
+	llp_device_use_end();
+	const int32_t waited = llp_backend_encode_wait(encoder);
+	llp_device_use_begin();
+	if (waited != LUNALUX_CODEC_OK)
+		return waited;
+
 	size_t count = 0;
 	pyrowave_result r = pyrowave_encoder_compute_num_packets(encoder->pw,
 	                                                        encoder->packet_boundary, &count);

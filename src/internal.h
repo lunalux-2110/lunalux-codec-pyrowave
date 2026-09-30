@@ -317,6 +317,13 @@ struct lunalux_codec_encoder_opaque
  * used: an encoder that only ever saw host planes has no backend state. */
 void llp_backend_encoder_teardown(lunalux_codec_encoder enc);
 
+/* Wait for the frame `encode_begin` just submitted to finish on the GPU, and
+ * nothing more. `src/encoder.c` calls it with the device lock released
+ * (`llp_device_use_end`), so that other instances' submissions do not queue
+ * behind this encode's GPU time (LX-10's finding 2, C-13). Must touch only
+ * this encoder's own state. */
+int32_t llp_backend_encode_wait(lunalux_codec_encoder enc);
+
 /* Turn the backend's per-stage timing on; false if it cannot time stages
  * (the command buffer total may still be reported). */
 bool llp_backend_encode_timing_enable(lunalux_codec_encoder enc);

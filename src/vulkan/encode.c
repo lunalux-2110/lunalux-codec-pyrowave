@@ -98,6 +98,16 @@ int32_t llp_backend_encode_dmabuf(lunalux_codec_encoder enc, const lunalux_codec
 	return llp_from_pyrowave(enc->error, "encode (dma-buf)", r);
 }
 
+/* The encode's GPU wait alone (`vendor/patches/vulkan/encoder-wait.patch`),
+ * which `src/encoder.c` makes without the device lock. It waits on this
+ * encoder's own fence; `compute_num_packets` after it, under the lock again,
+ * finds the fence already waited and reads the result. */
+int32_t llp_backend_encode_wait(lunalux_codec_encoder enc)
+{
+	pyrowave_clear_last_log_message();
+	return llp_from_pyrowave(enc->error, "waiting for the encode", pyrowave_encoder_wait(enc->pw));
+}
+
 /* C-12: stage timing is the Metal port's. Upstream's Vulkan device reports
  * Granite's own per-dispatch figures (`report-per-dispatch-timings.patch`),
  * which is a different measurement; nothing is wired here yet, and

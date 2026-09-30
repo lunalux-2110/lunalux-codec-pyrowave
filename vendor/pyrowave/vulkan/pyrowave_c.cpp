@@ -1285,6 +1285,19 @@ pyrowave_encoder_compute_num_packets_with_padding(
 	return PYROWAVE_SUCCESS;
 }
 
+// LunaLux (encoder-wait.patch): the wait compute_num_packets starts with, alone.
+// FenceHolder::wait takes the fence's own lock and calls only vkWaitSemaphores or
+// vkWaitForFences, neither of which needs the device externally synchronised, and it
+// records that it has waited, so the packet call after it does not wait again.
+pyrowave_result
+pyrowave_encoder_wait(pyrowave_encoder encoder)
+{
+	Util::set_thread_logging_interface(&null_logger);
+	if (encoder->queued_fence)
+		encoder->queued_fence->wait();
+	return PYROWAVE_SUCCESS;
+}
+
 pyrowave_result
 pyrowave_encoder_compute_num_packets(pyrowave_encoder encoder, size_t packet_boundary, size_t *num_packets)
 {

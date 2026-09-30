@@ -482,6 +482,14 @@ PYROWAVE_PUBLIC_API pyrowave_result
 pyrowave_encoder_encode_cpu_synchronous(pyrowave_encoder encoder, const pyrowave_cpu_buffer *buffers,
                                         const pyrowave_rate_control *rate_control);
 
+// LunaLux (encoder-wait.patch): block until the last encode's GPU work has
+// finished, and do nothing else. The packet calls below make this same wait
+// first and then read the result back. An embedder that serialises every call
+// into a shared device can make this one outside that serialisation, since it
+// waits on this encoder's own fence and touches nothing the device shares.
+// The encoder's own calls still must not overlap it.
+PYROWAVE_PUBLIC_API pyrowave_result pyrowave_encoder_wait(pyrowave_encoder encoder);
+
 // Can only be called after a successful encoding operation and result is only valid for that particular frame.
 // Computes the number of network packets required if each packet can consume a provided number of bytes.
 PYROWAVE_PUBLIC_API pyrowave_result

@@ -211,12 +211,12 @@ standalone (`cmake -S vendor/pyrowave/vulkan -B /tmp/pw && cmake --build
 
 ### The patches
 
-`patches/vulkan/` carries seven, and all seven apply cleanly to the pinned
-revisions in `scripts/vendor-pyrowave.sh`'s order (the glob's, alphabetical).
-C-13 checked that they reproduce the committed tree byte for byte. Four
-touch `pyrowave_c.cpp` and/or `pyrowave.h`, two touch
-`pyrowave_encoder.cpp`, and two touch shaders and have a build step behind
-them.
+`patches/vulkan/` carries eight, and all eight apply cleanly to the pinned
+revisions in `scripts/vendor-pyrowave.sh`'s order (the glob's, alphabetical;
+the names are chosen so that no locale's collation reorders them). C-13
+checked that they reproduce the committed tree byte for byte. Five touch
+`pyrowave_c.cpp` and/or `pyrowave.h`, two touch `pyrowave_encoder.cpp`, and
+two touch shaders and have a build step behind them.
 
 **`p16-cpu-buffers.patch`** — the same gap C-01's `10bit-metal-input.patch`
 closed on the Metal side, in the Vulkan C API's CPU-buffer entry points. They
@@ -337,6 +337,20 @@ but only when the rate control has to trim the picture. At the default 6
 bpp it does not, and the check passed without the tag. So the test now runs
 at 1 bpp (`CMakeLists.txt`), on both platforms. A control build, `main`'s own two shaders through `vendor-spirv.py`, matched
 `main` on every hash, so the recompile is neutral.
+
+**`encoder-wait.patch`** (C-13) — `pyrowave_encoder_wait`, the wait that
+`pyrowave_encoder_compute_num_packets` starts with, on its own. The plugin
+holds a process-wide lock around everything that touches the shared device
+(LX-10), and `compute_num_packets` blocks until the encode's GPU work is
+done, so the lock was held for the whole of the encode's GPU time and every
+other instance's submission (on a wall that re-sends, every decode) queued
+behind it. With this call the plugin submits under the lock, waits without
+it, and takes it back to read the result, as LX-10's dma-buf decode already
+does for its own wait. It is safe outside the lock because
+`FenceHolder::wait` takes the fence's own mutex and calls only
+`vkWaitSemaphores` / `vkWaitForFences`, which need no external
+synchronisation of the device; it also records the wait, so the packet call
+after it does not wait again.
 
 ### The shader that has a build step behind it
 
