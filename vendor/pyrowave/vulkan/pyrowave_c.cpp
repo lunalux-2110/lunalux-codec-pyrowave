@@ -321,6 +321,18 @@ pyrowave_result pyrowave_create_device(const pyrowave_device_create_info *info, 
 	return PYROWAVE_SUCCESS;
 }
 
+// LunaLux (gpu-intervals.patch)
+void pyrowave_device_read_intervals(pyrowave_device device, pyrowave_interval_cb cb, void *userdata, bool reset)
+{
+	Util::set_thread_logging_interface(&null_logger);
+	device->device.timestamp_log([=](const std::string &tag, const TimestampIntervalReport &report)
+	{
+		cb(userdata, tag.c_str(), report.time_per_accumulation * 1e3);
+	});
+	if (reset)
+		device->device.timestamp_log_reset();
+}
+
 void pyrowave_device_report_performance_stats(pyrowave_device device, pyrowave_message_cb cb, void *userdata, bool reset)
 {
 	Util::set_thread_logging_interface(&null_logger);
@@ -1112,6 +1124,10 @@ pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,
 				? device->request_borrowed_command_buffer(encoder->pyro_device->cmd)
 				: device->request_command_buffer(encoder->pyro_device->queue_type);
 
+	// LunaLux (gpu-intervals.patch): the whole command buffer's GPU time, clears and
+	// read-back copies included, beside the five stage intervals the encoder records.
+	auto start_encode = cmd->write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+
 	if (acquire)
 	{
 		for (size_t i = 0; i < acquire->num_images; i++)
@@ -1162,6 +1178,10 @@ pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,
 
 	cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
 				 VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+
+	// LunaLux (gpu-intervals.patch)
+	auto end_encode = cmd->write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+	device->register_time_interval("GPU", std::move(start_encode), std::move(end_encode), "Encode");
 
 	pyrowave_device_wait_semaphore(device, encoder->pyro_device->queue_type, acquire, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	encoder->queued_fence.reset();

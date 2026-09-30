@@ -211,10 +211,10 @@ standalone (`cmake -S vendor/pyrowave/vulkan -B /tmp/pw && cmake --build
 
 ### The patches
 
-`patches/vulkan/` carries eight, and all eight apply cleanly to the pinned
+`patches/vulkan/` carries nine, and all nine apply cleanly to the pinned
 revisions in `scripts/vendor-pyrowave.sh`'s order (the glob's, alphabetical;
 the names are chosen so that no locale's collation reorders them). C-13
-checked that they reproduce the committed tree byte for byte. Five touch
+checked that they reproduce the committed tree byte for byte. Six touch
 `pyrowave_c.cpp` and/or `pyrowave.h`, two touch `pyrowave_encoder.cpp`, and
 two touch shaders and have a build step behind them.
 
@@ -351,6 +351,19 @@ does for its own wait. It is safe outside the lock because
 `vkWaitSemaphores` / `vkWaitForFences`, which need no external
 synchronisation of the device; it also records the wait, so the packet call
 after it does not wait again.
+
+**`gpu-intervals.patch`** (C-13) — the encode's GPU time per stage, for
+`LUNALUX_CODEC_TIMING` on Linux. Upstream's encoder already writes a Vulkan
+timestamp around each of its five stages in the one command buffer, and
+Granite tallies them. The patch adds an interval around the whole command
+buffer ("Encode", which includes the clears and read-back copies no stage
+covers) and `pyrowave_device_read_intervals`, which returns the tallies as
+numbers rather than the sentences `report_performance_stats` prints. So
+Vulkan needs no pass split to time stages, unlike Metal, whose GPUs sample
+time only at pass boundaries (C-12 recorded that Vulkan "cannot split
+stages", which was the Metal port's constraint). A tally lands a few frames
+late, when Granite recycles the frame context, and it is the shared
+device's, so reading with a reset clears every instance's.
 
 ### The shader that has a build step behind it
 

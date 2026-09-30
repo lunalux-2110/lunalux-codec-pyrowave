@@ -177,6 +177,17 @@ PYROWAVE_PUBLIC_API pyrowave_result pyrowave_create_device_by_compat(
 PYROWAVE_PUBLIC_API void
 pyrowave_device_report_performance_stats(pyrowave_device device, pyrowave_message_cb cb, void *userdata, bool reset);
 
+// LunaLux (gpu-intervals.patch): the same timestamps as numbers rather than
+// sentences. One callback per named interval the device has timed since the last
+// reset, with its mean GPU milliseconds per dispatch. The encoder times "DWT",
+// "Quant", "Analyze", "Resolve" and "Packing", and "Encode" around its whole
+// command buffer. A result arrives a few frames late, when the device recycles the
+// frame context it was recorded in. The device is shared, so the tally is every
+// encoder's and decoder's on it, and a reset clears it for all of them.
+typedef void (*pyrowave_interval_cb)(void *userdata, const char *name, double ms_per_dispatch);
+PYROWAVE_PUBLIC_API void
+pyrowave_device_read_intervals(pyrowave_device device, pyrowave_interval_cb cb, void *userdata, bool reset);
+
 // Out pointers can be NULL, in which case nothing is written to them.
 PYROWAVE_PUBLIC_API void pyrowave_device_get_vk_device_handles(
 	pyrowave_device device,
