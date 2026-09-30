@@ -50,7 +50,9 @@ lunalux_codec_decoder llp_decoder_create(const lunalux_codec_config *config)
 		.chroma = llp_pw_chroma(config->chroma),
 	};
 
+	llp_device_use_begin();
 	pyrowave_result r = pyrowave_decoder_create(&info, &dec->pw);
+	llp_device_use_end();
 	if (r != PYROWAVE_SUCCESS)
 	{
 		llp_from_pyrowave(why, "pyrowave_decoder_create", r);
@@ -62,7 +64,9 @@ lunalux_codec_decoder llp_decoder_create(const lunalux_codec_config *config)
 	if (!llp_handle_register(dec, LLP_KIND_DECODER))
 	{
 		llp_set_error(why, "out of memory registering the decoder handle");
+		llp_device_use_begin();
 		pyrowave_decoder_destroy(dec->pw);
+		llp_device_use_end();
 		llp_device_release(dec->device);
 		free(dec);
 		return NULL;
@@ -76,12 +80,14 @@ void llp_decoder_destroy(lunalux_codec_decoder decoder)
 	if (!llp_handle_unregister(decoder, LLP_KIND_DECODER))
 		return;
 
+	llp_device_use_begin();
 	llp_backend_decoder_teardown(decoder);
+	pyrowave_decoder_destroy(decoder->pw);
+	llp_device_use_end();
 
 	for (int i = 0; i < 3; i++)
 		free(decoder->convert[i]);
 
-	pyrowave_decoder_destroy(decoder->pw);
 	llp_device_release(decoder->device);
 	free(decoder);
 }
@@ -255,15 +261,21 @@ int32_t llp_decode_finish(lunalux_codec_decoder decoder, lunalux_codec_frame *fr
 	if (decoder->packets_pushed == 0)
 	{
 		llp_dec_write_zero_frame(decoder, frame_out);
+		llp_device_use_begin();
 		pyrowave_decoder_clear(decoder->pw);
+		llp_device_use_end();
 		llp_set_error(decoder->error, "no packets arrived for this frame; wrote the zero fill");
 		return LUNALUX_CODEC_OK;
 	}
 
+	/* The backend takes the device lock itself: the dma-buf path lets go of
+	 * it while it waits for the GPU (`llp_device_use_begin`). */
 	int32_t result = llp_backend_decode(decoder, frame_out, to_surface);
 
 	decoder->packets_pushed = 0;
+	llp_device_use_begin();
 	pyrowave_decoder_clear(decoder->pw);
+	llp_device_use_end();
 	return result;
 }
 
