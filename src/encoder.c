@@ -33,7 +33,8 @@ lunalux_codec_encoder llp_encoder_create(const lunalux_codec_config *config)
 	char *create_error = llp_create_error_slot();
 	create_error[0] = '\0';
 
-	if (llp_validate_config(config, create_error, LLP_ERR_SIZE) != LUNALUX_CODEC_OK)
+	if (llp_validate_config(config, create_error, LLP_ERR_SIZE) != LUNALUX_CODEC_OK ||
+	    llp_validate_encoder_extent(config, create_error, LLP_ERR_SIZE) != LUNALUX_CODEC_OK)
 		return NULL;
 
 	lunalux_codec_encoder enc = calloc(1, sizeof(*enc));

@@ -96,6 +96,62 @@ int32_t llp_validate_config(const lunalux_codec_config *config, char *why, size_
 	return LUNALUX_CODEC_OK;
 }
 
+/* How many 32x32 coefficient blocks a frame of this config codes: the
+ * bitstream's own block-index ordering (`bitstream.md`), over the aligned
+ * extent (a multiple of 32, at least 128 each way). */
+static uint64_t llp_block_count_32x32(const lunalux_codec_config *config)
+{
+	uint64_t w = ((uint64_t)config->width + 31) & ~(uint64_t)31;
+	uint64_t h = ((uint64_t)config->height + 31) & ~(uint64_t)31;
+	if (w < 128) w = 128;
+	if (h < 128) h = 128;
+
+	uint64_t blocks = 0;
+	for (int level = 4; level >= 0; level--)
+		for (int component = 0; component < 3; component++)
+		{
+			if (level == 0 && component != 0 && config->chroma == LUNALUX_CODEC_CHROMA_420)
+				continue;
+			const uint64_t bx = ((w >> (level + 1)) + 31) / 32;
+			const uint64_t by = ((h >> (level + 1)) + 31) / 32;
+			blocks += (level == 4 ? 4 : 3) * bx * by;
+		}
+	return blocks;
+}
+
+/* C-14: both encoders' rate control packs a 32x32 block's index into the low
+ * 16 bits of each rate-distortion operation (`analyze_rate_control`,
+ * `block_index | (saving << 16)`; `resolve_rate_control` reads it back with
+ * `bitfieldExtract(.., 0, 16)`). Past 65 536 blocks the index wraps, and a
+ * trim meant for a fine level-0 block lands on a coarse one at the front of
+ * the frame. Measured on an M2: 6464x3456 4:4:4 (65 910 blocks) codes 1.073
+ * bpp against a 1 bpp ceiling and loses picture where it matters most; 8K
+ * 4:4:4 (98 085) faults the GPU encode, and the next frame segfaults the
+ * host inside PyroWave's `packetize`. Upstream's to fix (research/c14-...);
+ * until then such an encoder is refused here, by name, rather than built. */
+#define LLP_MAX_ENCODE_BLOCKS 65536u
+
+int32_t llp_validate_encoder_extent(const lunalux_codec_config *config, char *why,
+                                    size_t why_size)
+{
+	(void)why_size;
+	const uint64_t blocks = llp_block_count_32x32(config);
+	if (blocks > LLP_MAX_ENCODE_BLOCKS)
+	{
+		llp_set_error(why, "a %ux%u %s encode is %llu 32x32 blocks, and PyroWave's rate "
+		                   "control can address %u (a 16-bit block index): past that it "
+		                   "trims the wrong blocks and overruns its bitstream. 4:2:0 at this "
+		                   "size is %llu",
+		              config->width, config->height, llp_chroma_name(config->chroma),
+		              (unsigned long long)blocks, LLP_MAX_ENCODE_BLOCKS,
+		              (unsigned long long)llp_block_count_32x32(&(lunalux_codec_config){
+		                  .width = config->width, .height = config->height,
+		                  .chroma = LUNALUX_CODEC_CHROMA_420 }));
+		return LUNALUX_CODEC_ERR_UNSUPPORTED;
+	}
+	return LUNALUX_CODEC_OK;
+}
+
 bool llp_chroma_compatible(uint32_t config_chroma, uint32_t frame_chroma,
                            char *why, size_t why_size)
 {
