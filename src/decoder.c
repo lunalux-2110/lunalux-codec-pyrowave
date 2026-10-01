@@ -92,6 +92,76 @@ void llp_decoder_destroy(lunalux_codec_decoder decoder)
 	free(decoder);
 }
 
+/* C-14: walk a packet's 32x32 blocks the way PyroWave's parser will, and refuse
+ * the packet if one of them would hang that parser or send the GPU's dequant
+ * reading past the block. Neither tree checks either (`pyrowave_decoder.cpp`
+ * and the Metal `pyrowave_bitstream.cpp`, line for line the same):
+ *
+ *   - A block whose `payload_words` is below its own 8-byte header. PyroWave
+ *     rejects it -- unless its `block_index` was already seen this frame, when
+ *     it returns early, advances by `payload_words` x 4 = 0 bytes and spins
+ *     forever. Sixteen bytes (two headers, one block index, the second with
+ *     `payload_words` 0) hang the caller's thread.
+ *   - A block whose code words claim more bit planes than its `payload_words`
+ *     hold. `wavelet_dequant` sizes every read from the code words and never
+ *     looks at `payload_words`, so it reads on into the next block, and past
+ *     the frame's GPU buffer when the block is last (up to ~2.4 KB).
+ *
+ * The plane check reads only the code words, 3 bytes an 8x8 block. What it
+ * leaves is the sign bits, whose count is the number of nonzero coefficients
+ * and costs a pass over every plane byte to know: at most 128 bytes, plus the
+ * one word and one byte the shader reads ahead. Upstream's to close; see
+ * research/c14-upstream-report.md. Extended headers are PyroWave's to check. */
+static bool llp_packet_well_formed(const uint8_t *buf, size_t len, char *why)
+{
+	size_t off = 0;
+	while (len - off >= 8)
+	{
+		uint32_t w0;
+		memcpy(&w0, buf + off, sizeof(w0));
+		if (w0 >> 31)
+		{
+			off += 8;
+			continue;
+		}
+
+		const uint32_t words = (w0 >> 16) & 0xfffu;
+		const size_t bytes = (size_t)words * 4;
+		if (words < 2)
+		{
+			llp_set_error(why, "a block at byte %zu declares %u payload words, fewer than its "
+			                   "own 8-byte header", off, words);
+			return false;
+		}
+		if (bytes > len - off)
+		{
+			llp_set_error(why, "a block at byte %zu declares %zu bytes, %zu are left", off,
+			              bytes, len - off);
+			return false;
+		}
+
+		const uint32_t ballot = w0 & 0xffffu;
+		const size_t n = (size_t)__builtin_popcount(ballot);
+		size_t need = 8 + 3 * n;
+		for (size_t i = 0; i < n && need <= bytes; i++)
+		{
+			const uint8_t *cw = buf + off + 8 + 2 * i;
+			const uint32_t code = (uint32_t)cw[0] | ((uint32_t)cw[1] << 8);
+			const uint32_t q = buf[off + 8 + 2 * n + i] & 0xfu;
+			for (int sub = 0; sub < 8; sub++)
+				need += ((code >> (2 * sub)) & 3u) + q;
+		}
+		if (need > bytes)
+		{
+			llp_set_error(why, "a block at byte %zu codes at least %zu bytes of header and bit planes in "
+			                   "%zu bytes", off, need, bytes);
+			return false;
+		}
+		off += bytes;
+	}
+	return true;
+}
+
 int32_t llp_decode_packet(lunalux_codec_decoder decoder, const uint8_t *buf, size_t len)
 {
 	if (!llp_handle_valid(decoder, LLP_KIND_DECODER))
@@ -110,6 +180,9 @@ int32_t llp_decode_packet(lunalux_codec_decoder decoder, const uint8_t *buf, siz
 		llp_set_error(decoder->error, "packet length is 0");
 		return LUNALUX_CODEC_ERR_CORRUPT_PACKET;
 	}
+
+	if (!llp_packet_well_formed(buf, len, decoder->error))
+		return LUNALUX_CODEC_ERR_CORRUPT_PACKET;
 
 	pyrowave_result r = pyrowave_decoder_push_packet(decoder->pw, buf, len);
 	if (r != PYROWAVE_SUCCESS)
