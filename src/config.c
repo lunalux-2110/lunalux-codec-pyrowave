@@ -127,7 +127,7 @@ static uint64_t llp_block_count_32x32(const lunalux_codec_config *config)
  * the frame. Measured on an M2: 6464x3456 4:4:4 (65 910 blocks) codes 1.073
  * bpp against a 1 bpp ceiling and loses picture where it matters most; 8K
  * 4:4:4 (98 085) faults the GPU encode, and the next frame segfaults the
- * host inside PyroWave's `packetize`. Upstream's to fix (research/c14-...);
+ * host inside PyroWave's `packetize`. Upstream's to fix (research/c14-upstream-report.md);
  * until then such an encoder is refused here, by name, rather than built. */
 #define LLP_MAX_ENCODE_BLOCKS 65536u
 
