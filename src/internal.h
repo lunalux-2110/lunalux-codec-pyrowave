@@ -135,6 +135,9 @@ typedef struct llp_geometry
 } llp_geometry;
 
 int32_t llp_validate_config(const lunalux_codec_config *config, char *why, size_t why_size);
+/* The encoder's extra limit: what its rate control can address (C-14). */
+int32_t llp_validate_encoder_extent(const lunalux_codec_config *config, char *why,
+                                    size_t why_size);
 
 /* The geometry of a frame in `chroma` at this config's extent and depth. */
 void llp_geometry_of(const lunalux_codec_config *config, uint32_t chroma, llp_geometry *out);

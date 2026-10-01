@@ -359,8 +359,18 @@ add_test(NAME determinism
 	COMMAND lunalux-codec-probe --plugin ${PLUGIN_PATH} determinism
 	        --width 1280 --height 720 --depth 10 --bpp 1000)
 
+# C-14: the quantizer records a block's statistics in `errors[0..msb + 1]`,
+# 15 entries, so no quantized coefficient may reach 2^14. This builds the
+# frame that reaches the analytic maximum (luma HH at level 4, 12 418, msb
+# 13) and checks off the wire that it does and that no picture goes past it.
+# It fails if a change to the quant resolution or the transform's gain moves
+# the maximum past the array.
+add_test(NAME bounds
+	COMMAND lunalux-codec-probe --plugin ${PLUGIN_PATH} bounds
+	        --width 1920 --height 1080 --depth 10)
+
 foreach(t describe landmines roundtrip-1080p-10bit-444 roundtrip-host-planes
-          roundtrip-8bit-420 loss golden chroma422-path determinism)
+          roundtrip-8bit-420 loss golden chroma422-path determinism bounds)
 	# Every one of these drives a real GPU and none of them may become a
 	# hardware-run-length problem: the project's cap is 45 s (agent-workflow.md).
 	set_tests_properties(${t} PROPERTIES TIMEOUT 45)

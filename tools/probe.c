@@ -16,6 +16,7 @@
  *   golden      a known answer for this build's bitstream
  *   determinism the same frame encoded three times is the same wire bytes
  *   chroma422   a 4:2:2 frame through a 4:4:4 codec, at the quality floor
+ *   bounds      the largest quantized coefficient, off the wire (C-14)
  *
  * Every run is bounded: no subcommand encodes more frames than it was asked
  * for, and the defaults are tens of frames, not thousands (45 s cap).
@@ -65,6 +66,7 @@
 #endif
 
 #include <dlfcn.h>
+#include <signal.h>
 #include <math.h>
 #include <unistd.h>
 #include <stdarg.h>
@@ -751,6 +753,66 @@ static void refuse_config(const api *a, lunalux_codec_config c, const char *what
 	printf("  ok    refuses %s: %s\n", what, why);
 }
 
+/* C-14: packets a receiver on a shared network can be handed -- a stranger on
+ * the same group (MV-08), a corrupted datagram -- that PyroWave's own parser
+ * does not survive. Each must come back refused by name, promptly. */
+static void hostile_alarm(int sig)
+{
+	(void)sig;
+	static const char msg[] = "FAIL: decode_packet did not return within 5 s: the "
+	                          "parser is spinning (C-14's 16-byte hang)\n";
+	(void)!write(2, msg, sizeof(msg) - 1);
+	_exit(1);
+}
+
+static void put_header(uint8_t *at, uint32_t ballot, uint32_t words, uint32_t block)
+{
+	const uint32_t w0 = ballot | (words << 16) | (1u << 28);   /* sequence 1 */
+	const uint32_t w1 = block << 8;
+	memcpy(at, &w0, 4);
+	memcpy(at + 4, &w1, 4);
+}
+
+static void hostile_packets(const api *a)
+{
+	lunalux_codec_config c = good_config();
+	lunalux_codec_decoder dec = a->v.decoder_create(&c);
+	if (!dec) { fail("decoder_create: %s", a->v.create_error()); return; }
+
+	/* Well formed: one block that codes nothing, two words. */
+	uint8_t one[8];
+	put_header(one, 0, 2, 0);
+	check(a->v.decode_packet(dec, one, sizeof(one)) == LUNALUX_CODEC_OK,
+	      "a block of header alone decodes");
+
+	/* Two headers, one block index, the second with no payload words: PyroWave
+	 * returns early for the duplicate and advances by 0 bytes, forever. */
+	uint8_t hang[16];
+	put_header(hang, 0, 2, 1);
+	put_header(hang + 8, 0, 0, 1);
+	signal(SIGALRM, hostile_alarm);
+	alarm(5);
+	const int32_t r = a->v.decode_packet(dec, hang, sizeof(hang));
+	alarm(0);
+	signal(SIGALRM, SIG_DFL);
+	check(r == LUNALUX_CODEC_ERR_CORRUPT_PACKET,
+	      "a repeated block with 0 payload words is refused, not spun on");
+	printf("        %s\n", a->v.decoder_last_error(dec));
+
+	/* Sixteen 8x8 blocks whose code words claim 18 planes in every subblock
+	 * (2 304 bytes) inside 14 words: the dequant shader would read ~2.4 KB on. */
+	uint8_t over[56];
+	memset(over, 0, sizeof(over));
+	put_header(over, 0xffffu, 14, 2);
+	memset(over + 8, 0xff, 32);        /* code words: 3 planes in every subblock */
+	memset(over + 40, 0x0f, 16);       /* QScale: 15 quality planes */
+	check(a->v.decode_packet(dec, over, sizeof(over)) == LUNALUX_CODEC_ERR_CORRUPT_PACKET,
+	      "a block coding more bit planes than its payload words hold is refused");
+	printf("        %s\n", a->v.decoder_last_error(dec));
+
+	a->v.decoder_destroy(dec);
+}
+
 static int cmd_landmines(const api *a)
 {
 	printf("landmines\n");
@@ -765,6 +827,16 @@ static int cmd_landmines(const api *a)
 	c = good_config(); c.height = 100000;      refuse_config(a, c, "height past the 14-bit limit");
 	c = good_config(); c.depth = 9;            refuse_config(a, c, "a depth that is no bit");
 	c = good_config(); c.chroma = 7;           refuse_config(a, c, "an unknown chroma value");
+	/* C-14: past 65 536 32x32 blocks the rate control's 16-bit block index
+	 * wraps; 6464x3456 4:4:4 is 65 910 of them. 6400x3456 (65 055) is fine. */
+	c = good_config(); c.width = 6464; c.height = 3456;
+	                                           refuse_config(a, c, "more blocks than the rate control addresses");
+	c = good_config(); c.width = 6400; c.height = 3456;
+	{
+		lunalux_codec_encoder big = a->v.encoder_create(&c);
+		check(big != NULL, "encoder_create accepts 6400x3456 4:4:4, 65 055 blocks");
+		if (big) a->v.encoder_destroy(big);
+	}
 	/* Ruling 1: 4:2:2 is a chroma a FRAME may be in, and this codec says so
 	 * in `chroma_mask` — but its bitstream has one chroma bit and 4:2:2 is
 	 * not one of the two. Configuring it is refused, and the refusal has to
@@ -953,6 +1025,7 @@ static int cmd_landmines(const api *a)
 
 	plane_set_free(&out);
 	picture_free(&pic);
+	hostile_packets(a);
 	return 0;
 }
 
@@ -2101,6 +2174,359 @@ static int run_golden(const api *a, const options *o)
 	return g_failures ? 1 : 0;
 }
 
+/* ---------------------------------------------------------------- bounds
+ *
+ * C-14: how large a quantized coefficient this codec can produce from
+ * in-range input, measured off the wire.
+ *
+ * The quantizer (`wavelet_quant`, both backends) records a block's
+ * statistics in `errors[0..msb + 1]`, a 15-entry array, where `msb` is the
+ * top bit of the block's largest quantized coefficient. So `msb` must stay at
+ * or below 13. Every coefficient is a linear function of the input, so its
+ * largest possible magnitude is half the L1 norm of its equivalent filter
+ * (the input is DC-shifted to [-0.5, 0.5]) times the band's quant
+ * resolution. The worst band is luma HH at the deepest level: 3.03 x 4096 =
+ * 12 418, 2^13.6. This builds the frame that reaches it -- full-scale +/-,
+ * laid out as the sign of that band's filter -- plus a zone plate,
+ * full-scale steps and noise, and reads each 8x8 block's bit-plane count
+ * back out of the bitstream. The quantizer's `msb` does not depend on the
+ * rate; the rate only decides whether the wire shows it untrimmed, which is
+ * why the bpp goes up to 64. */
+
+#define BOUNDS_LEVELS 5
+
+/* One level of the CDF 9/7 analysis exactly as `dwt.comp` lifts it: even
+ * samples become low-pass (x 1/K), odd ones high-pass (x K), with
+ * whole-sample symmetric extension at the ends. */
+static void bounds_analyse(const double *in, int n, double *lo, double *hi, double *tmp)
+{
+	static const double lift[4] = { -1.586134342059924, -0.052980118572961,
+	                                 0.882911075530934, 0.443506852043971 };
+	const double k = 1.230174104914001;
+	memcpy(tmp, in, sizeof(double) * (size_t)n);
+	for (int step = 0; step < 4; step++)
+	{
+		const int start = (step & 1) ? 0 : 1;
+		for (int i = start; i < n; i += 2)
+		{
+			const int l = i - 1 < 0 ? 1 - i : i - 1;
+			const int r = i + 1 >= n ? 2 * (n - 1) - (i + 1) : i + 1;
+			tmp[i] += lift[step] * (tmp[l] + tmp[r]);
+		}
+	}
+	for (int i = 0; i < n / 2; i++)
+	{
+		lo[i] = tmp[2 * i] / k;
+		hi[i] = tmp[2 * i + 1] * k;
+	}
+}
+
+/* The equivalent filter of one coefficient near the middle of a 1-D signal
+ * of `n` samples: its weight on every input sample. */
+static bool bounds_taps(int level, bool high, int n, double *taps)
+{
+	double *a = malloc(sizeof(double) * (size_t)n * 4);
+	if (!a) return false;
+	double *cur = a, *lo = a + n, *hi = a + 2 * n, *tmp = a + 3 * n;
+	for (int p = 0; p < n; p++)
+	{
+		memset(cur, 0, sizeof(double) * (size_t)n);
+		cur[p] = 1.0;
+		int len = n;
+		for (int l = 0; l < level; l++)
+		{
+			bounds_analyse(cur, len, lo, hi, tmp);
+			len /= 2;
+			memcpy(cur, lo, sizeof(double) * (size_t)len);
+		}
+		bounds_analyse(cur, len, lo, hi, tmp);
+		taps[p] = (high ? hi : lo)[len / 4];
+	}
+	free(a);
+	return true;
+}
+
+/* `quant_resolution` per band, `get_quant_resolution` at precision 1 (the
+ * default of both backends, and the build's). */
+static double bounds_qres(int level, int component, int band)
+{
+	int bits = 8 + (band == 0 ? 2 : band < 3 ? 1 : 0) + level - (component ? 1 : 0);
+	const double r = (double)(1 << bits);
+	return r < 4096.0 ? r : 4096.0;
+}
+
+/* What the wire says, per (level, component, band): the largest number of
+ * bit planes any 4x2 subblock carries. Untrimmed by the rate control, that is
+ * the quantizer's `msb + 1`. */
+typedef struct bounds_seen
+{
+	int planes[BOUNDS_LEVELS][3][4];
+	size_t bytes;
+	bool parsed;
+} bounds_seen;
+
+typedef struct bounds_band
+{
+	int first, count, level, component, band;
+} bounds_band;
+
+static int bounds_layout(const options *o, bounds_band *out)
+{
+	int w = (o->width + 31) & ~31, h = (o->height + 31) & ~31;
+	if (w < 128) w = 128;
+	if (h < 128) h = 128;
+	int index = 0, n = 0;
+	for (int level = BOUNDS_LEVELS - 1; level >= 0; level--)
+		for (int c = 0; c < 3; c++)
+		{
+			if (level == 0 && c != 0 && !o->is444)
+				continue;
+			for (int band = level == BOUNDS_LEVELS - 1 ? 0 : 1; band < 4; band++)
+			{
+				const int bx = ((w >> (level + 1)) + 31) / 32;
+				const int by = ((h >> (level + 1)) + 31) / 32;
+				out[n++] = (bounds_band){ index, bx * by, level, c, band };
+				index += bx * by;
+			}
+		}
+	return n;
+}
+
+static bool bounds_parse(const packets *pk, const bounds_band *bands, int nbands,
+                         bounds_seen *seen)
+{
+	memset(seen, 0, sizeof(*seen));
+	for (int p = 0; p < pk->count; p++)
+	{
+		const uint8_t *d = pk->data + pk->offset[p];
+		const size_t size = pk->size[p];
+		size_t off = 0;
+		while (off + 8 <= size)
+		{
+			uint32_t w0, w1;
+			memcpy(&w0, d + off, 4);
+			memcpy(&w1, d + off + 4, 4);
+			if (w0 >> 31)            /* an extended (start of frame) header */
+			{
+				off += 8;
+				continue;
+			}
+			const uint32_t ballot = w0 & 0xffffu;
+			const uint32_t words = (w0 >> 16) & 0xfffu;
+			const int block = (int)(w1 >> 8);
+			const int count = __builtin_popcount(ballot);
+			if (words == 0 || off + (size_t)words * 4 > size ||
+			    8 + 3 * (size_t)count > (size_t)words * 4)
+				return false;
+			const bounds_band *b = NULL;
+			for (int i = 0; i < nbands && !b; i++)
+				if (block >= bands[i].first && block < bands[i].first + bands[i].count)
+					b = &bands[i];
+			if (!b)
+				return false;
+			for (int i = 0; i < count; i++)
+			{
+				uint16_t code;
+				memcpy(&code, d + off + 8 + 2 * (size_t)i, 2);
+				const uint8_t q = d[off + 8 + 2 * (size_t)count + (size_t)i];
+				for (int sub = 0; sub < 8; sub++)
+				{
+					const int planes = ((code >> (2 * sub)) & 3) + (q & 0xf);
+					int *slot = &seen->planes[b->level][b->component][b->band];
+					if (planes > *slot)
+						*slot = planes;
+				}
+			}
+			off += (size_t)words * 4;
+		}
+		seen->bytes += size;
+	}
+	seen->parsed = true;
+	return true;
+}
+
+/* The five pictures. `sign` is the worst-case pattern's period, built once. */
+enum { BOUNDS_WORST, BOUNDS_ZONE, BOUNDS_STEP1, BOUNDS_STEP32, BOUNDS_NOISE, BOUNDS_FRAMES };
+static const char *const bounds_names[BOUNDS_FRAMES] = {
+	"worst (L4 HH sign)", "zone plate", "steps 1 px", "steps 32 px", "noise",
+};
+
+static bool bounds_picture(picture *pic, int which, const options *o, const int8_t *sign,
+                           int period, int phase)
+{
+	if (which == BOUNDS_NOISE)
+	{
+		picture like;
+		if (!picture_make(&like, o->width, o->height, o->is444, o->depth)) return false;
+		const bool ok = picture_noise(pic, &like);
+		picture_free(&like);
+		return ok;
+	}
+	if (!picture_make(pic, o->width, o->height, o->is444, o->depth))
+		return false;
+	const int m = pic->max_code;
+	const int w[3] = { pic->width, pic->chroma_width, pic->chroma_width };
+	const int h[3] = { pic->height, pic->chroma_height, pic->chroma_height };
+	for (int p = 0; p < 3; p++)
+		for (int y = 0; y < h[p]; y++)
+		{
+			uint8_t *row = pic->plane[p] + (size_t)y * pic->stride[p];
+			for (int x = 0; x < w[p]; x++)
+			{
+				uint32_t v;
+				switch (which)
+				{
+				case BOUNDS_WORST:
+					v = sign[(x + phase) % period] * sign[(y + phase) % period] > 0 ? (uint32_t)m : 0u;
+					break;
+				case BOUNDS_ZONE:
+				{
+					const double r2 = (double)x * x + (double)y * y;
+					v = (uint32_t)lround(0.5 * m * (1.0 + cos(M_PI * r2 / (double)w[p])));
+					break;
+				}
+				case BOUNDS_STEP1:
+					v = ((x + y) & 1) ? (uint32_t)m : 0u;
+					break;
+				default:
+					v = (((x / 16) + (y / 16)) & 1) ? (uint32_t)m : 0u;
+					break;
+				}
+				store(row, x, v, pic->bytes_per_sample);
+			}
+		}
+	return true;
+}
+
+static int bounds_measure(const api *a, const options *o);
+
+static int run_bounds(const api *a, const options *o)
+{
+	printf("bounds\n");
+
+	/* A decoder held for the whole run keeps the plugin's shared device
+	 * alive, as any real host's open instances do. Without one, every
+	 * encoder below is the device's only instance and the device is torn
+	 * down and built again each time -- and on Vulkan the 18th rebuild in a
+	 * process fails (C-14's finding; `encoder_create: generic error`). */
+	const lunalux_codec_config held_config = {
+		.width = (uint32_t)o->width, .height = (uint32_t)o->height,
+		.chroma = o->is444 ? LUNALUX_CODEC_CHROMA_444 : LUNALUX_CODEC_CHROMA_420,
+		.depth = depth_bit(o->depth), .bpp_x1000 = 4000,
+		.frame_rate_num = 60, .frame_rate_den = 1, .packet_boundary = 1200,
+	};
+	lunalux_codec_decoder held = a->v.decoder_create(&held_config);
+	if (!held) { fail("decoder_create: %s", a->v.create_error()); return 1; }
+	const int rc = bounds_measure(a, o);
+	a->v.decoder_destroy(held);
+	return rc;
+}
+
+static int bounds_measure(const api *a, const options *o)
+{
+
+	/* The deepest level's high-pass filter, from a 1024-sample signal: its
+	 * middle coefficient sits at sample 512. */
+	enum { N = 1024, PERIOD = 256 };
+	double *taps = malloc(sizeof(double) * N);
+	int8_t sign[PERIOD];
+	if (!taps || !bounds_taps(BOUNDS_LEVELS - 1, true, N, taps))
+	{ free(taps); fail("out of memory"); return 1; }
+
+	int first = -1, last = -1;
+	double l1 = 0.0;
+	for (int i = 0; i < N; i++)
+		if (fabs(taps[i]) > 1e-12)
+		{
+			if (first < 0) first = i;
+			last = i;
+			l1 += fabs(taps[i]);
+		}
+	check(last - first + 1 <= PERIOD, "the level-4 filter fits one 256-sample period");
+	for (int i = 0; i < PERIOD; i++)
+		sign[i] = taps[first + i < N ? first + i : N - 1] < 0.0 ? -1 : 1;
+	free(taps);
+	/* The coefficient whose window starts at `first` in the signal has one at
+	 * the same phase every 256 pixels in the frame. */
+	const int phase = PERIOD - (first % PERIOD);
+
+	const double coef = 0.5 * l1 * l1;
+	const double worst = coef * bounds_qres(BOUNDS_LEVELS - 1, 0, 3);
+	const int predicted_msb = (int)floor(log2(worst));
+	printf("  luma HH, level 4: filter L1 %.4f per axis, |coefficient| <= %.4f, "
+	       "x 4096 = %.1f (2^%.3f): msb %d, so errors[%d] at most\n",
+	       l1, coef, worst, log2(worst), predicted_msb, predicted_msb + 1);
+	check(predicted_msb + 1 <= 14, "the analytic bound keeps errors[msb + 1] inside 15 entries");
+
+	bounds_band bands[64];
+	const int nbands = bounds_layout(o, bands);
+	static const uint32_t rates[] = { 1000, 4000, 16000, 64000 };
+	const int nrates = (int)(sizeof(rates) / sizeof(rates[0]));
+	int overall = 0;
+
+	printf("  %-20s %7s %9s  %s\n", "picture", "bpp", "coded", "most bit planes: overall (where)");
+	for (int f = 0; f < BOUNDS_FRAMES; f++)
+	{
+		picture pic;
+		if (!bounds_picture(&pic, f, o, sign, PERIOD, phase))
+		{ fail("out of memory"); return 1; }
+		for (int r = 0; r < nrates; r++)
+		{
+			lunalux_codec_config config = {
+				.width = (uint32_t)o->width, .height = (uint32_t)o->height,
+				.chroma = o->is444 ? LUNALUX_CODEC_CHROMA_444 : LUNALUX_CODEC_CHROMA_420,
+				.depth = depth_bit(o->depth),
+				.bpp_x1000 = rates[r],
+				.frame_rate_num = 60, .frame_rate_den = 1,
+				.packet_boundary = 1200,
+			};
+			lunalux_codec_frame frame =
+				frame_of(&config, LUNALUX_CODEC_FRAME_HOST_PLANES, config.chroma);
+			for (int i = 0; i < 3; i++)
+			{
+				frame.planes[i] = pic.plane[i];
+				frame.strides[i] = pic.stride[i];
+			}
+
+			lunalux_codec_encoder enc = a->v.encoder_create(&config);
+			if (!enc) { fail("encoder_create: %s", a->v.create_error()); continue; }
+			packets pk = { 0 };
+			bounds_seen seen;
+			const int32_t n = a->v.encode_begin(enc, &frame);
+			if (n < 0)
+				fail("%s at %u bpp: encode_begin returned %d: %s", bounds_names[f],
+				     rates[r] / 1000, n, a->v.encoder_last_error(enc));
+			else if (packets_take(a, enc, n, 1200, &pk) &&
+			         !bounds_parse(&pk, bands, nbands, &seen))
+				fail("%s at %u bpp: a packet did not parse", bounds_names[f], rates[r] / 1000);
+			a->v.encoder_destroy(enc);
+			if (n < 0 || !seen.parsed) { packets_free(&pk); continue; }
+
+			int most = 0, wl = 0, wc = 0, wb = 0;
+			for (int l = 0; l < BOUNDS_LEVELS; l++)
+				for (int c = 0; c < 3; c++)
+					for (int b = 0; b < 4; b++)
+						if (seen.planes[l][c][b] > most)
+						{ most = seen.planes[l][c][b]; wl = l; wc = c; wb = b; }
+			if (most > overall) overall = most;
+			static const char *const band_name[4] = { "LL", "HL", "LH", "HH" };
+			printf("  %-20s %7u %8.3f   %2d (L%d %s %s); luma L4 HH %d\n", bounds_names[f],
+			       rates[r] / 1000, 8.0 * (double)seen.bytes / ((double)o->width * o->height),
+			       most, wl, wc == 0 ? "Y" : wc == 1 ? "Cb" : "Cr", band_name[wb],
+			       seen.planes[BOUNDS_LEVELS - 1][0][3]);
+			check(most <= predicted_msb + 1, "no block carries more planes than the bound");
+			if (f == BOUNDS_WORST && r == nrates - 1)
+				check(seen.planes[BOUNDS_LEVELS - 1][0][3] == predicted_msb + 1,
+				      "the worst-case frame reaches the bound in luma L4 HH, untrimmed");
+			packets_free(&pk);
+		}
+		picture_free(&pic);
+	}
+	printf("  most bit planes anywhere: %d, so msb %d and errors[%d] at most\n",
+	       overall, overall - 1, overall);
+	return g_failures ? 1 : 0;
+}
+
 /* ------------------------------------------------------------------ main */
 
 static void usage(void)
@@ -2115,6 +2541,7 @@ static void usage(void)
 		"  loss         drop every Nth packet\n"
 		"  golden       compare this build's bitstream to a known answer\n"
 		"  dmabuf-fence Linux: an unfinished GPU frame plus its acquire fence\n"
+		"  bounds       the largest quantized coefficient any picture reaches\n"
 		"\n"
 		"options:\n"
 		"  --width N --height N --depth 8|10 --chroma 444|420\n"
@@ -2153,6 +2580,10 @@ int main(int argc, char **argv)
 		.write_golden = false,
 	};
 	const char *command = NULL;
+
+	/* Line-buffered even into a pipe or a file, so a run that dies inside the
+	 * plugin still shows the line it was on (C-14's 8K crash did not). */
+	setvbuf(stdout, NULL, _IOLBF, 0);
 
 	for (int i = 1; i < argc; i++)
 	{
@@ -2226,6 +2657,7 @@ int main(int argc, char **argv)
 	else if (!strcmp(command, "golden")) rc = run_golden(&a, &o);
 	else if (!strcmp(command, "determinism")) rc = run_determinism(&a, &o);
 	else if (!strcmp(command, "chroma422")) rc = run_chroma422(&a, &o);
+	else if (!strcmp(command, "bounds")) rc = run_bounds(&a, &o);
 #if PROBE_HAVE_DMABUF
 	else if (!strcmp(command, "dmabuf-fence")) rc = run_dmabuf_fence(&a, &o);
 #endif
