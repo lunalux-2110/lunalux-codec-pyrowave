@@ -1,10 +1,29 @@
 /* The shared PyroWave device, on Vulkan.
  *
- * Same shape and same lifetime rules as the Metal one in
- * `src/metal/device.m`: creating it compiles the pipelines, so upstream says
- * to create one and share it, and it is reference counted by live encoder
- * and decoder instances and torn down with the last one. A host that loads
- * the plugin, probes it and unloads it leaves no pipelines behind.
+ * Creating it compiles the pipelines, so upstream says to create one and
+ * share it. It is counted by live encoder and decoder instances, as the Metal
+ * one in `src/metal/device.m` is -- but **unlike Metal's it is kept when the
+ * count reaches zero, for the life of the process** (C-16).
+ *
+ * Why: tearing it down destroys its `VkInstance`, and with the last instance
+ * the Vulkan loader unloads the driver. NVIDIA's (`libnvidia-tls.so`, 595.91)
+ * takes glibc's static TLS each time it is loaded, and glibc never gives
+ * static TLS back. On the-brain the 19th load in a process fails with "cannot
+ * allocate memory in static TLS block"; the loader skips the NVIDIA driver
+ * without an error, `vkEnumeratePhysicalDevices` returns only llvmpipe, and
+ * PyroWave's encoder refuses llvmpipe's subgroups -- "generic error" on the
+ * 18th `encoder_create` of a process whose only instance came and went
+ * (C-14). `research/c16-device-churn.md` has the measurements: a plain Vulkan
+ * program does the same, and a bigger glibc reserve
+ * (`GLIBC_TUNABLES=glibc.rtld.optional_static_tls=...`) only moves the cliff.
+ * Kept, the instance holds the driver loaded and nothing is loaded twice. It
+ * also spares a viewer that reopens its one compressed tile the device's
+ * bring-up and pipeline compile.
+ *
+ * It is not destroyed at exit either. By then the driver's own destructors
+ * may have run (it was loaded after this plugin, so its are run first), and a
+ * `vkDestroyDevice` into a finalised driver is a crash on the way out; the
+ * kernel driver reclaims everything a process held when it ends.
  *
  * What is *not* here is any Vulkan of our own. `pyrowave_create_default_device`
  * brings up its own instance, physical device and queues, and the plugin
@@ -146,18 +165,10 @@ void llp_device_release(llp_device *device)
 		return;
 	}
 
-	if (--g_box->refs == 0)
-	{
-		/* Upstream requires every encoder and decoder created from the device
-		 * to be destroyed first, which the refcount guarantees: the count is
-		 * exactly the number of live instances. */
-		if (stats_wanted())
-			pyrowave_device_report_performance_stats(g_box->pub.pw, stats_line, NULL, true);
-
-		pyrowave_device_destroy(g_box->pub.pw);
-		free(g_box);
-		g_box = NULL;
-	}
+	/* The last instance going away keeps the device (see the top of this
+	 * file): it is the next instance's, in this process, for good. */
+	if (--g_box->refs == 0 && stats_wanted())
+		pyrowave_device_report_performance_stats(g_box->pub.pw, stats_line, NULL, true);
 	pthread_mutex_unlock(&g_lock);
 }
 
