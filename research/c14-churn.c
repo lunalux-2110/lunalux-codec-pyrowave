@@ -7,7 +7,9 @@
  * driver 595.84) the 18th `encoder_create` fails, "pyrowave_encoder_create:
  * generic error (-1)", with or without an encode in between, on the C-14
  * branch and on the installed `main`. With a decoder held open the whole
- * time (HOLD=1), the device lives and 40 passes succeed. Not diagnosed.
+ * time (HOLD=1), the device lives and 40 passes succeed. Diagnosed and fixed
+ * by C-16 (the NVIDIA driver cannot be loaded a 19th time into one process;
+ * the device now lives as long as the process): research/c16-device-churn.md.
  *
  *   cc -O1 -I include -o churn research/c14-churn.c -ldl
  *   ./churn build/lunalux-codec-pyrowave.so 1        # fails at 18

@@ -17,6 +17,7 @@
  *   determinism the same frame encoded three times is the same wire bytes
  *   chroma422   a 4:2:2 frame through a 4:4:4 codec, at the quality floor
  *   bounds      the largest quantized coefficient, off the wire (C-14)
+ *   churn       create and destroy instances with nothing else open (C-16)
  *
  * Every run is bounded: no subcommand encodes more frames than it was asked
  * for, and the defaults are tens of frames, not thousands (45 s cap).
@@ -2527,6 +2528,70 @@ static int bounds_measure(const api *a, const options *o)
 	return g_failures ? 1 : 0;
 }
 
+/* ----------------------------------------------------------------- churn
+ *
+ * C-16: `--frames` cycles of an encoder and then a decoder, each created and
+ * destroyed with nothing else open, so each is its device's only instance.
+ * On Vulkan that used to destroy the device -- and its VkInstance -- every
+ * time, and on the-brain the 18th `encoder_create` failed: NVIDIA's driver
+ * cannot be loaded a 19th time into one process (glibc's static TLS runs
+ * out), and the loader falls back to llvmpipe without a word. The first and
+ * last cycles encode a frame, so the device is shown to work, not only to be
+ * made. */
+static int run_churn(const api *a, const options *o)
+{
+	printf("churn\n");
+	const lunalux_codec_config c = {
+		.width = (uint32_t)o->width, .height = (uint32_t)o->height,
+		.chroma = o->is444 ? LUNALUX_CODEC_CHROMA_444 : LUNALUX_CODEC_CHROMA_420,
+		.depth = depth_bit(o->depth), .bpp_x1000 = 4000,
+		.frame_rate_num = 60, .frame_rate_den = 1, .packet_boundary = 1200,
+	};
+	picture pic;
+	if (!picture_make(&pic, o->width, o->height, o->is444, o->depth))
+	{ fail("out of memory"); return 1; }
+
+	const uint64_t t0 = now_ns();
+	int cycle = 1;
+	for (; cycle <= o->frames; cycle++)
+	{
+		lunalux_codec_encoder enc = a->v.encoder_create(&c);
+		if (!enc)
+		{
+			fail("cycle %d: encoder_create: %s", cycle, a->v.create_error());
+			break;
+		}
+		if (cycle == 1 || cycle == o->frames)
+		{
+			lunalux_codec_frame frame =
+				frame_of(&c, LUNALUX_CODEC_FRAME_HOST_PLANES, c.chroma);
+			for (int i = 0; i < 3; i++)
+			{
+				frame.planes[i] = pic.plane[i];
+				frame.strides[i] = pic.stride[i];
+			}
+			const int32_t n = a->v.encode_begin(enc, &frame);
+			if (n <= 0)
+				fail("cycle %d: encode_begin returned %d: %s", cycle, n,
+				     a->v.encoder_last_error(enc));
+		}
+		a->v.encoder_destroy(enc);
+
+		lunalux_codec_decoder dec = a->v.decoder_create(&c);
+		if (!dec)
+		{
+			fail("cycle %d: decoder_create: %s", cycle, a->v.create_error());
+			break;
+		}
+		a->v.decoder_destroy(dec);
+	}
+	printf("  %d of %d cycles, %.0f ms each\n", cycle - 1, o->frames,
+	       ms_since(t0) / (cycle > 1 ? cycle - 1 : 1));
+	check(cycle > o->frames, "every cycle made a working encoder and a decoder");
+	picture_free(&pic);
+	return g_failures ? 1 : 0;
+}
+
 /* ------------------------------------------------------------------ main */
 
 static void usage(void)
@@ -2542,6 +2607,7 @@ static void usage(void)
 		"  golden       compare this build's bitstream to a known answer\n"
 		"  dmabuf-fence Linux: an unfinished GPU frame plus its acquire fence\n"
 		"  bounds       the largest quantized coefficient any picture reaches\n"
+		"  churn        --frames cycles of an encoder and a decoder, each alone\n"
 		"\n"
 		"options:\n"
 		"  --width N --height N --depth 8|10 --chroma 444|420\n"
@@ -2658,6 +2724,7 @@ int main(int argc, char **argv)
 	else if (!strcmp(command, "determinism")) rc = run_determinism(&a, &o);
 	else if (!strcmp(command, "chroma422")) rc = run_chroma422(&a, &o);
 	else if (!strcmp(command, "bounds")) rc = run_bounds(&a, &o);
+	else if (!strcmp(command, "churn")) rc = run_churn(&a, &o);
 #if PROBE_HAVE_DMABUF
 	else if (!strcmp(command, "dmabuf-fence")) rc = run_dmabuf_fence(&a, &o);
 #endif

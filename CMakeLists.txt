@@ -369,8 +369,16 @@ add_test(NAME bounds
 	COMMAND lunalux-codec-probe --plugin ${PLUGIN_PATH} bounds
 	        --width 1920 --height 1080 --depth 10)
 
+# C-16: a process whose only instance comes and goes, 100 times. On Vulkan
+# the device used to go with it, and the NVIDIA driver could not be loaded a
+# 19th time: the 18th encoder_create failed. The device now lives as long as
+# the process.
+add_test(NAME churn
+	COMMAND lunalux-codec-probe --plugin ${PLUGIN_PATH} churn
+	        --frames 100 --width 640 --height 360 --depth 10)
+
 foreach(t describe landmines roundtrip-1080p-10bit-444 roundtrip-host-planes
-          roundtrip-8bit-420 loss golden chroma422-path determinism bounds)
+          roundtrip-8bit-420 loss golden chroma422-path determinism bounds churn)
 	# Every one of these drives a real GPU and none of them may become a
 	# hardware-run-length problem: the project's cap is 45 s (agent-workflow.md).
 	set_tests_properties(${t} PROPERTIES TIMEOUT 45)
