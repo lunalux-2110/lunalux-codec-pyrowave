@@ -4,7 +4,11 @@ What changed in each release of the PyroWave codec plugin for LunaLux.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Each release matches the LunaLux engine release of the same number.
 
-## [Unreleased] — becomes 0.4.0
+## [Unreleased]
+
+Nothing yet.
+
+## [0.4.0] — 2026-12-24
 
 ### Added
 
