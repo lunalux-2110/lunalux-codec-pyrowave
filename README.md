@@ -1,200 +1,96 @@
-# LunaLux PyroWave codec plugin
+# PyroWave for LunaLux
 
-A codec plugin for [LunaLux 2110](https://github.com/lunalux2110): one
-library file that a LunaLux engine loads at runtime and uses to turn frames
-into ST 2110-22 payload bytes and back.
+**An intra-frame wavelet codec plugin for SMPTE ST 2110-22, on Metal (Mac) and Vulkan (Linux).**
 
-It wraps **[PyroWave](https://github.com/Themaister/pyrowave)** — an
-MIT-licensed, entropy-coder-free CDF 9/7 wavelet codec — vendored here at a
-pinned revision.
+It lets a [LunaLux](https://github.com/lunalux-2110/lunalux-engine) machine send and receive compressed video.
+One raw 1080p60 stream fills about a quarter of a 10 GbE link.
+With PyroWave, the same link carries 11 to 170 of them, depending on the picture.
+4K60 fits easily.
 
-**Two backends, one ABI** (ADR 0028). Which one a machine builds is decided
-at build time and nowhere else:
+It wraps [PyroWave](https://github.com/Themaister/pyrowave) by Hans-Kristian Arntzen:
+an MIT-licensed CDF 9/7 wavelet codec with no entropy coder, built for low latency on the GPU.
+Each frame stands alone, so a lost packet costs part of one frame, never the next.
 
-| platform | backend | why |
-|---|---|---|
-| arm64 macOS | PyroWave's **Metal** port | measured faster than Vulkan-over-MoltenVK on an M2 — 2.601 ms against 4.671 for a 1080p encode — so it stays the Mac primary as a documented choice (ADR 0028 §3) |
-| Linux | PyroWave's own **Vulkan** implementation | the maintained upstream path, and native on Linux with no translation layer (ADR 0028 §2) |
+## What it is
 
-arm64 only on macOS: PyroWave's Metal port needs the Apple7 GPU family, so
-Intel and AMD Macs are out. x86-64 Linux with any Vulkan 1.3 driver is
-expected to work; what has been measured is an RTX A6000.
-
-A host sees no difference between the two beyond what `describe` says. The
-one place it shows is the currency of a GPU-resident frame: on Darwin a plane
-is an `IOSurfaceRef` (ruling 5), on Linux it is a **dma-buf** (ruling 10 /
-ADR 0029). Both builds claim `CAP_SURFACE` — on Linux only where the driver
-can actually import one, which `describe` checks at load time.
-
-## Why this is a separate repo
-
-ADR 0015: **the LunaLux engine ships no codec implementations at all.** What
-is open, LunaLux implements openly — the ST 2110-22 RTP framing, the SDP
-signalling, the packetization all live in the engine and are codec-agnostic,
-so LunaLux can receive, identify and measure any conformant -22 stream. Only
-turning bits into pixels needs a plugin, and a plugin's author carries their
-own licence and their own patent exposure.
-
-PyroWave is MIT and patent-clear, so it did not have to be kept at arm's
-length — and the rule holds anyway, because the boundary is the ecosystem
-play, not only the licensing firewall. Anyone can write a codec plugin for
-LunaLux without asking us. This repo is the first one, and the worked example.
-
-## What it does
-
-- **Encodes and decodes** 4:4:4 and 4:2:0, 8-bit and 10-bit, up to 16384
-  square (the bitstream's own limit).
-- **Takes a frame from the GPU or from host memory.** A GPU-resident frame
-  costs no staging copy at all: ~1.9 ms/frame at 1080p on macOS, and rather
-  more than that on a discrete GPU — a 4K 4:4:4 10-bit encode on an A6000 is
-  **4.1 ms through a dma-buf against 61 ms through host planes**, for the
-  same bitstream byte for byte. That is what ADR 0025 exists to stop a GPU
-  producer paying.
-- **Reports the packet count before any packet is taken**, because the
-  ST 2110-21 pacer needs N at frame start.
-- **Tolerates loss by contract.** Packets arrive in any order, or not at all;
-  the decoder always produces a frame and never waits for one that is gone.
-
-What it does **not** do, deliberately: the RTP payload format and the SDP.
-Those are the engine's, on the other side of the boundary — that separation
-is ADR 0015.
+- **One library file** the LunaLux engine loads at run time, through LunaLux's codec plugin C ABI.
+  The engine itself contains no codec; it does the ST 2110-22 framing and the SDP.
+- **Two backends, one plugin.** PyroWave's Metal port on an Apple Silicon Mac. PyroWave's own Vulkan implementation on Linux.
+- **4:4:4 and 4:2:0, 8-bit and 10-bit**, up to 16384 × 16384.
+- **Frames straight from the GPU** (IOSurface on a Mac, dma-buf on Linux), with no copy through host memory.
+- **Loss-tolerant.** Packets may arrive in any order or not at all. The decoder always makes a frame and never waits.
 
 ## Measured
 
-### macOS, Metal backend
+| | Mac: M2 MacBook Air, Metal | Linux: NVIDIA RTX A6000, Vulkan |
+|---|---|---|
+| Encode, 1080p 4:4:4 10-bit | 2.06 ms | 0.65 ms |
+| Decode, 1080p 4:4:4 10-bit | 1.39 ms | — |
+| Encode, 2160p 4:4:4 10-bit | — | 4.14 ms |
+| Decode, 2160p | — | 0.34 ms |
+| Worst error, 1080p test picture | 4 codes of 1023 | — |
+| PSNR, 1080p test picture | Y 69.9 dB · Cb 75.8 · Cr 76.1 | — |
 
-1920x1080, 4:4:4, 10-bit, on an M2 Air (fanless, otherwise idle), through the
-IOSurface path, on the probe's own test picture:
-
-| | |
-|---|---|
-| encode | 2.06 ms/frame |
-| decode | 1.39 ms/frame |
-| host-planes encode | 3.94 ms/frame (the staging copy, priced) |
-| worst error | **4 codes of 1023** |
-| PSNR | Y 69.9 dB, Cb 75.8, Cr 76.1 |
-| largest packet | **1516 bytes**, against a 1200-byte request |
-
-The last row is not a defect and it is not rare: a coded 32x32 block is the
-smallest thing a packet can carry, so a block bigger than the boundary comes
-back whole. C-01 measured 1592 bytes. The payload format splits it
-(ADR 0026 section 2); this plugin reports it honestly.
-
-### Linux, Vulkan backend
-
-On an RTX A6000. GPU interval is the codec's own cost; the two wall-clock
-columns are what a host actually waits for, through each frame kind:
-
-| | GPU encode | encode, dma-buf | encode, host planes |
-|---|---|---|---|
-| 1080p 4:2:0 8-bit | 0.135 ms | 0.596 ms | 1.101 ms |
-| 1080p 4:4:4 10-bit | **0.184 ms** | **0.647 ms** | 3.331 ms |
-| 2160p 4:2:0 8-bit | 0.324 ms | 3.842 ms | 14.427 ms |
-| 2160p 4:4:4 10-bit | **0.447 ms** | **4.143 ms** | 61.233 ms |
-
-The two right-hand columns produce **identical bitstreams**, byte for byte:
-the frame kind is a transport, not a codec change. Decode at 4K is 0.338 ms
-through a dma-buf against 25.960 through host planes.
-
-C-10 measured only the right-hand column and concluded, correctly for the
-time, that "this backend is a 1080p part on Linux". It is not any more: at
-60 fps a 4K 4:4:4 10-bit encode is 25 % of a frame interval.
-`research/c11-dmabuf.md` has the before/after tables, where the 60 ms
-actually went, what a dma-buf import costs, and why a 10-bit plane is
-imported as `R8G8_UNORM`; `research/c10-linux-vulkan.md` has the per-stage
-GPU breakdown.
-
-`scripts/acceptance.sh` re-measures all of it on whichever backend this
-machine builds, and fails if the quality floor or (on macOS) the encode
-ceiling moves.
-
-## Build
-
-```sh
-scripts/build.sh          # cmake + ctest, about a second of tests
-scripts/acceptance.sh     # the whole acceptance run, unattended
-scripts/license-check.sh  # the vendored trees' licences, asserted
-```
-
-and from a Mac, for the other backend:
-
-```sh
-scripts/linux-build.sh [host]   # rsync to a Linux box, build and test there
-```
-
-No network and no fetch step: both PyroWave trees are committed under
-`vendor/`, at under 7 MB against the 1.5 GB a full checkout of them would be.
-See [vendor/VENDORING.md](vendor/VENDORING.md) for the pinned revisions, the
-patches carried on top of them, what was dropped and why, and what to do when
-moving to a new revision.
-
-The build is CMake because both vendored trees are CMake projects with
-generated shader headers and compile settings of their own — a Makefile would
-mean re-authoring upstream's build and then keeping the two in step forever.
-What this repo does *not* do is build upstream's own shared-library target:
-that produces a second file, and a codec plugin should be one. Upstream's
-sources are compiled into static archives and linked in, so the plugin is
-self-contained and exports exactly one symbol, the ABI entry point —
-enforced on Linux with a version script and asserted on both platforms by
-`scripts/build.sh`.
-
-## Install
-
-A host looks for plugins in `~/Library/Application Support/LunaLux/codecs/`,
-with `--codec-dir` as an override for tests.
-
-```sh
-mkdir -p ~/Library/Application\ Support/LunaLux/codecs
-cp build/lunalux-codec-pyrowave.dylib ~/Library/Application\ Support/LunaLux/codecs/
-```
-
-On Linux the folder is `~/.local/share/lunalux/codecs/`
-(`$XDG_DATA_HOME/lunalux/codecs` when that is set), and a build produces
-`build/lunalux-codec-pyrowave.so`. From a Mac, `scripts/linux-build.sh`
-builds and tests this tree on a Linux box (the-brain by default). The build
-lands in `~/lunalux/gate/codec-<worktree>`, where the engine's gate prunes
-it, and installs nothing. `--install` makes a green build the installed
-plugin, in the places the engine's `docs/linux-dev-box.md` names:
-
-```sh
-bash scripts/linux-build.sh --install      # from the Mac
-# on the box: ~/lunalux/codec-pyrowave is the tree it came from, and
-# ~/.local/share/lunalux/codecs/lunalux-codec-pyrowave.so the plugin
-lunalux-probe codecs                       # says what loaded, and why anything did not
-```
+Times are what the host waits for, with frames passed on the GPU, on an otherwise idle machine.
+At 4 bits per pixel, 1080p60 test pictures took 70–150 Mbit/s.
+`scripts/acceptance.sh` measures all of it again on your machine, and fails if quality drops.
+[research/](research/) has the full tables and how they were taken.
 
 ## Interop, honestly
 
-PyroWave over ST 2110-22 rides a **private mapping**: `video/pyrowave` in the
-SDP (ADR 0026 section 3). No third party implements it, so this is
-LunaLux-to-LunaLux only, the same way MAXUDP jumbo frames are. It is exactly
-right for generator to multiviewer and for machine-to-machine monitoring, and
-it is never right on a converter path.
+PyroWave over ST 2110-22 uses a **private SDP mapping**, `video/pyrowave`.
+No other vendor implements it. It is LunaLux to LunaLux only.
 
-The quality picture is equally honest. This codec reaches transparency very
-cheaply on synthetic content and expensively on film grain, which is what an
-entropy-coder-free design buys and costs. For monitoring, multiviewing and
-machine-to-machine transport it is the right codec. For contribution or
-archive it is not, and nothing here pretends otherwise.
+- Right for: test patterns to a multiviewer, monitoring, machine-to-machine links, 4K on 10 GbE.
+- Not for: a converter path, contribution, or archive.
 
-## Layout
+The quality is honest too.
+It is transparent on graphics and test patterns at very low rates, and expensive on film grain.
+That is what a codec without an entropy coder buys and costs.
 
+A LunaLux controller never offers a PyroWave stream to a receiver that has not said it can decode one.
+
+## Install
+
+The plugin goes in LunaLux's codec folder. Every LunaLux app on the machine then finds it.
+
+| | File | Folder |
+|---|---|---|
+| Mac | `lunalux-codec-pyrowave.dylib` | `~/Library/Application Support/LunaLux/codecs/` |
+| Linux | `lunalux-codec-pyrowave.so` | `~/.local/share/lunalux/codecs/` |
+
+**Mac:** download the `.dylib` from the [release page](https://github.com/lunalux-2110/lunalux-codec-pyrowave/releases).
+It is not notarized, so clear the download flag before copying it in:
+
+```sh
+xattr -d com.apple.quarantine lunalux-codec-pyrowave.dylib
+mkdir -p ~/Library/Application\ Support/LunaLux/codecs
+cp lunalux-codec-pyrowave.dylib ~/Library/Application\ Support/LunaLux/codecs/
 ```
-include/lunalux_codec.h   the ABI, a copy of the engine's (see CLAUDE.md), ruling 10 included
-src/                      the plugin shim -- everything not platform-specific
-src/backend.h             where the line between the two backends is drawn
-src/metal/                the Darwin half: IOSurfaces, MTLTextures, readback
-src/vulkan/               the Linux half: device, dma-buf import, encode/decode
-tools/probe.c             a minimal host: dlopen, dlsym, drive, measure
-tools/dmabuf_producer.c   Linux: a GPU producer for the probe to hand over
-tests/                    the chroma unit test and one known answer per backend
-vendor/pyrowave/metal/    PyroWave's Metal port, pinned and patched
-vendor/pyrowave/vulkan/   PyroWave's Vulkan implementation + Granite, ditto
-research/                 what each measurement brief actually found
-scripts/                  build, acceptance, licence audit, re-vendor
+
+**Linux:** build it (below), then copy `build/lunalux-codec-pyrowave.so` into the folder.
+
+Check it with `lunalux-probe codecs`. It says what loaded, and why anything did not.
+
+**Requirements:** an Apple Silicon Mac (the Metal port needs the Apple7 GPU family; Intel Macs are out),
+or x86-64 Linux with a Vulkan 1.3 driver. Only the RTX A6000 has been measured on Linux.
+
+## Build
+
+Needs CMake and a C/C++ compiler. Nothing is fetched: both PyroWave trees are vendored under `vendor/`.
+
+```sh
+scripts/build.sh          # build and run the tests (about a second)
+scripts/acceptance.sh     # the full acceptance run, unattended
+scripts/license-check.sh  # the vendored code's licences, checked
 ```
+
+The same command builds the Metal plugin on a Mac and the Vulkan one on Linux.
+`scripts/linux-build.sh <host>` builds and tests on a Linux machine from a Mac, over SSH.
+[vendor/VENDORING.md](vendor/VENDORING.md) has the pinned revisions and the patches carried on them.
+
+The plugin exports exactly one symbol, the ABI entry point. `scripts/build.sh` checks that.
 
 ## Licence
 
-MIT — see [LICENSE](LICENSE), and [NOTICE](NOTICE) for the vendored code's
-provenance and terms.
+MIT ([LICENSE](LICENSE)). The vendored PyroWave and its dependencies keep their own licences: see [NOTICE](NOTICE).
