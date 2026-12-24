@@ -30,7 +30,10 @@ cd "$(dirname "$0")/.." || exit 1
 
 INSTALL=""
 if [ "${1:-}" = "--install" ]; then INSTALL=1; shift; fi
-HOST="${1:-the-brain}"
+# The Linux box: first argument, else $LUNALUX_LINUX (the engine's
+# scripts/fleet.env names it; export it, or pass the host).
+HOST="${1:-${LUNALUX_LINUX:-}}"
+[ -n "$HOST" ] || { echo "linux-build: pass the Linux host, or set LUNALUX_LINUX" >&2; exit 2; }
 [ $# -gt 0 ] && shift
 if [ "${1:-}" = "--" ]; then shift; fi
 REMOTE_ARGS="$*"

@@ -1,5 +1,7 @@
 # C-12 — the PyroWave Metal encode, measured and cut
 
+*Machine names: see `docs/bench.md` in lunalux-engine.*
+
 What a 4K 4:4:4 PyroWave encode costs on the Mac GPU, stage by stage. What was
 cut, what that bought the multiview wall on lab-brat, and what is left.
 

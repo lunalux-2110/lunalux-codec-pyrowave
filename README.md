@@ -151,7 +151,7 @@ cp build/lunalux-codec-pyrowave.dylib ~/Library/Application\ Support/LunaLux/cod
 On Linux the folder is `~/.local/share/lunalux/codecs/`
 (`$XDG_DATA_HOME/lunalux/codecs` when that is set), and a build produces
 `build/lunalux-codec-pyrowave.so`. From a Mac, `scripts/linux-build.sh`
-builds and tests this tree on a Linux box (the-brain by default). The build
+builds and tests this tree on a Linux box ($LUNALUX_LINUX by default; the engine's `scripts/fleet.env` names it). The build
 lands in `~/lunalux/gate/codec-<worktree>`, where the engine's gate prunes
 it, and installs nothing. `--install` makes a green build the installed
 plugin, in the places the engine's `docs/linux-dev-box.md` names:

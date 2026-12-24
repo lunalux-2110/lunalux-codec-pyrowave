@@ -1,5 +1,7 @@
 # C-16 — why the 18th device failed, and why the device now stays
 
+*Machine names: see `docs/bench.md` in lunalux-engine.*
+
 the-brain: RTX A6000, NVIDIA driver **595.91.07**, Ubuntu 26.04, glibc's
 default tunables, Vulkan loader from the distribution.
 
