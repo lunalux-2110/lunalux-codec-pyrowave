@@ -1,5 +1,7 @@
 # C-10 — the Linux native-Vulkan backend, measured
 
+*Machine names: see `docs/bench.md` in lunalux-engine.*
+
 What PyroWave's **Vulkan** implementation costs on an RTX A6000 when it is
 driven through **this plugin's own ABI** rather than through upstream's C API
 directly, which is the gap C-09 left: its numbers came from a bench of its

@@ -1,5 +1,7 @@
 # C-13 — the Vulkan encode: the frame tag, a buffer overrun, and the lock
 
+*Machine names: see `docs/bench.md` in lunalux-engine.*
+
 This covers C-12's frame-tag cut ported to the Vulkan encoder, and what it
 bought the-brain's wall. It also covers an upstream buffer overrun the port
 exposed, which both backends had. Then the Vulkan encode's per-stage timing,

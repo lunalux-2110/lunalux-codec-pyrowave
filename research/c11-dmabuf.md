@@ -1,5 +1,7 @@
 # C-11 — the Linux GPU-resident frame kind, measured
 
+*Machine names: see `docs/bench.md` in lunalux-engine.*
+
 What a 4K frame costs on Linux once the codec can be handed a buffer the GPU
 already holds, and where the 60 ms C-10 could not account for actually went.
 

@@ -1,5 +1,7 @@
 # PyroWave: five bounds problems, with frames and fixes
 
+*Machine names: see `docs/bench.md` in lunalux-engine.*
+
 *A report for PyroWave's maintainer, drafted 2026-09-30 by the LunaLux 2110
 project, which ships PyroWave as a codec plugin (Metal on macOS, the Vulkan
 implementation on Linux). Not sent; the owner sends it.*

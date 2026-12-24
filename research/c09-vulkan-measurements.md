@@ -1,5 +1,7 @@
 # C-09 — the Vulkan codec path, measured
 
+*Machine names: see `docs/bench.md` in lunalux-engine.*
+
 What PyroWave's **Vulkan** implementation costs on the two machines this
 project has, and what that says about the macOS primary (ADR 0028 §3).
 
